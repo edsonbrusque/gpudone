@@ -15,6 +15,8 @@
 // Build: ./build.sh [linux|windows|all]
 
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +29,7 @@
 #else
 #include <dlfcn.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 
 static const char *VERSION = "0.1.0-dev";
@@ -40,9 +43,39 @@ struct Config {
     unsigned int busy_secs;     // sustained high time before an episode starts
     unsigned int idle_secs;     // sustained quiet time before work is considered done
     unsigned int interval_secs; // seconds between NVML polls
+    unsigned int gpu_index;     // which NVML device to monitor
 };
 
-static const Config DEFAULT_CONFIG = {30, 3, 10, 1};
+static const Config DEFAULT_CONFIG = {30, 3, 10, 1, 0};
+
+// The tunable settings as data: long CLI flag name (which is also the
+// config file key), usage description, valid range, and which Config
+// field it fills. Single source of truth for the CLI parser, the config
+// file parser, and the help text, so names and ranges can't drift apart.
+// `unsigned int Config::*field` is a pointer-to-member: it stores *which*
+// field to touch, and `cfg.*field` then reads or writes that field on a
+// concrete Config.
+struct SettingDesc {
+    const char *name;
+    const char *help;
+    unsigned int min;
+    unsigned int max;
+    unsigned int Config::*field;
+};
+
+static const SettingDesc SETTINGS[] = {
+    {"threshold", "busy when GPU utilization >= N%", 1, 100, &Config::threshold_pct},
+    {"busy-secs", "sustained high seconds before an episode starts", 1, 3600, &Config::busy_secs},
+    {"idle-secs", "sustained quiet seconds before work counts as done", 1, 3600, &Config::idle_secs},
+    {"interval", "seconds between polls", 1, 60, &Config::interval_secs},
+    {"gpu-index", "NVML index of the GPU to monitor", 0, 63, &Config::gpu_index},
+};
+
+static const size_t NUM_SETTINGS = sizeof(SETTINGS) / sizeof(SETTINGS[0]);
+
+// Config file name searched for next to the executable and in the user
+// config dir (see apply_config()).
+static const char *CONFIG_FILE_NAME = "gpu_monitor.conf";
 
 // Width the status ticker line is padded to, so that a shorter line
 // printed with \r fully overwrites a longer one without ANSI escapes
@@ -60,6 +93,18 @@ static const unsigned int BEEP_TONE_MS = 350;
 // the declaration sites in log_event() and main() can't drift apart.
 static const size_t CLOCK_BUF_LEN = 16;
 static const size_t LINE_BUF_LEN = 128;
+
+// Same idea for the sensor display fields ("224.7 W") and formatted
+// durations ("999h 59m 59s"), each declared at more than one site.
+static const size_t SENSOR_BUF_LEN = 16;
+static const size_t DURATION_BUF_LEN = 32;
+
+// Filesystem paths assembled during the config file lookup.
+static const size_t PATH_BUF_LEN = 512;
+
+// Configuration file lines; comments can run long, and a line that
+// overflows even this is reported rather than misparsed.
+static const size_t CONFIG_LINE_BUF_LEN = 512;
 
 // ---------------------------------------------------------------------------
 // Platform shims
@@ -83,11 +128,42 @@ static void sleep_ms(unsigned int ms) {
     Sleep(ms);
 }
 
-static void notify_beep(void) {
+// Directory of the running executable, trailing separator included, for
+// the config file lookup. Returns false if it can't be determined.
+static bool executable_dir(char *buf, size_t len) {
+    DWORD n = GetModuleFileNameA(NULL, buf, (DWORD)len);
+    if (n == 0 || n >= len) {
+        return false;
+    }
+    char *slash = strrchr(buf, '\\');
+    if (slash == NULL) {
+        return false;
+    }
+    slash[1] = '\0';
+    return true;
+}
+
+// User configuration directory, trailing separator included. Returns
+// false if it can't be determined.
+static bool user_config_dir(char *buf, size_t len) {
+    const char *base = getenv("APPDATA");
+    if (base == NULL) {
+        return false;
+    }
+    int n = snprintf(buf, len, "%s\\", base);
+    return n > 0 && (size_t)n < len;
+}
+
+// Play the notification sound; returns false if the platform beep path
+// reported failure. blocking only matters on the WSL path - Beep() is
+// synchronous anyway.
+static bool notify_beep(bool blocking) {
+    (void)blocking;
     // Beep() blocks, but 700 ms once per completed episode is harmless
     // to the 1 s poll loop.
-    Beep(BEEP_TONE1_HZ, BEEP_TONE_MS);
-    Beep(BEEP_TONE2_HZ, BEEP_TONE_MS);
+    bool ok = Beep(BEEP_TONE1_HZ, BEEP_TONE_MS) != 0;
+    ok = Beep(BEEP_TONE2_HZ, BEEP_TONE_MS) != 0 && ok;
+    return ok;
 }
 
 #else
@@ -109,22 +185,63 @@ static void sleep_ms(unsigned int ms) {
     nanosleep(&ts, NULL);
 }
 
-static void notify_beep(void) {
+// Directory of the running executable, trailing separator included, for
+// the config file lookup. Returns false if it can't be determined.
+static bool executable_dir(char *buf, size_t len) {
+    ssize_t n = readlink("/proc/self/exe", buf, len - 1);
+    if (n <= 0 || (size_t)n >= len - 1) {
+        // n == len - 1 means readlink may have truncated the path.
+        return false;
+    }
+    buf[n] = '\0';
+    char *slash = strrchr(buf, '/');
+    if (slash == NULL) {
+        return false;
+    }
+    slash[1] = '\0';
+    return true;
+}
+
+// User configuration directory, trailing separator included. Returns
+// false if it can't be determined.
+static bool user_config_dir(char *buf, size_t len) {
+    // freedesktop convention: XDG_CONFIG_HOME overrides ~/.config.
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    int n;
+    if (xdg != NULL && xdg[0] != '\0') {
+        n = snprintf(buf, len, "%s/", xdg);
+    } else {
+        const char *home = getenv("HOME");
+        if (home == NULL) {
+            return false;
+        }
+        n = snprintf(buf, len, "%s/.config/", home);
+    }
+    return n > 0 && (size_t)n < len;
+}
+
+// Play the notification sound; returns false if the platform beep path
+// reported failure. On WSL, blocking selects a synchronous interop shell
+// whose exit status reflects the real beep attempt (--beep uses this);
+// non-blocking backgrounds it so powershell's ~1 s startup can't stall
+// the poll loop, at the cost of a status that only covers the spawn.
+static bool notify_beep(bool blocking) {
     if (getenv("WSL_DISTRO_NAME") != NULL) {
         // Under WSL the sound must come out of Windows; use interop.
-        // Backgrounded so powershell's ~1 s startup doesn't stall the loop.
         char cmd[192];
         snprintf(cmd, sizeof(cmd),
                  "powershell.exe -NoProfile -Command "
                  "'[console]::beep(%u,%u); [console]::beep(%u,%u)' "
-                 ">/dev/null 2>&1 &",
-                 BEEP_TONE1_HZ, BEEP_TONE_MS, BEEP_TONE2_HZ, BEEP_TONE_MS);
-        int rc = system(cmd);
-        (void)rc;
+                 ">/dev/null 2>&1%s",
+                 BEEP_TONE1_HZ, BEEP_TONE_MS, BEEP_TONE2_HZ, BEEP_TONE_MS,
+                 blocking ? "" : " &");
+        return system(cmd) == 0;
     } else {
         // Bare Linux: terminal bell.
-        fputs("\a", stdout);
-        fflush(stdout);
+        (void)blocking;
+        bool ok = fputs("\a", stdout) != EOF;
+        ok = fflush(stdout) == 0 && ok;
+        return ok;
     }
 }
 
@@ -190,30 +307,61 @@ static bool load_nvml(void) {
     nvml.get_power_usage = (nvmlDeviceGetPowerUsage_fn)library_symbol(lib, "nvmlDeviceGetPowerUsage");
     nvml.error_string = (nvmlErrorString_fn)library_symbol(lib, "nvmlErrorString");
 
+    // Temperature and power are display/statistics extras: if the driver's
+    // library lacks them, the tool still runs and shows n/a for those
+    // fields. Everything else is required.
     if (nvml.init == NULL || nvml.shutdown == NULL || nvml.get_handle_by_index == NULL ||
-        nvml.get_name == NULL || nvml.get_utilization == NULL || nvml.get_temperature == NULL ||
-        nvml.get_power_usage == NULL || nvml.error_string == NULL) {
+        nvml.get_name == NULL || nvml.get_utilization == NULL || nvml.error_string == NULL) {
         fprintf(stderr, "Error: %s is missing expected NVML entry points.\n", lib_name);
         return false;
     }
     return true;
 }
 
-// Read one GPU sample. Utilization is the signal the state machine needs,
-// so its NVML return code is passed through; temperature and power are
-// display-only best-effort reads that leave the zeroed defaults on failure.
-static int read_gpu_sample(nvmlDevice_t device, nvmlUtilization_t *util, unsigned int *temp_c, unsigned int *power_mw) {
-    util->gpu = 0;
-    util->memory = 0;
-    *temp_c = 0;
-    *power_mw = 0;
-    int rc = nvml.get_utilization(device, util);
+// One GPU reading. Utilization is the signal the state machine needs;
+// temperature and power are best-effort extras whose _ok flags say whether
+// the value is real (entry point present and the read succeeded) or must
+// be shown as n/a and kept out of the run statistics.
+struct GpuSample {
+    nvmlUtilization_t util;
+    unsigned int temp_c;
+    unsigned int power_mw;
+    bool temp_ok;
+    bool power_ok;
+};
+
+// Read one GPU sample. The utilization NVML return code is passed through;
+// a non-success rc means the whole sample is unusable.
+static int read_gpu_sample(nvmlDevice_t device, GpuSample *s) {
+    memset(s, 0, sizeof(*s));
+    int rc = nvml.get_utilization(device, &s->util);
     if (rc != NVML_SUCCESS) {
         return rc;
     }
-    nvml.get_temperature(device, NVML_TEMPERATURE_GPU, temp_c);
-    nvml.get_power_usage(device, power_mw);
+    s->temp_ok = (nvml.get_temperature != NULL &&
+                  nvml.get_temperature(device, NVML_TEMPERATURE_GPU, &s->temp_c) == NVML_SUCCESS);
+    s->power_ok = (nvml.get_power_usage != NULL &&
+                   nvml.get_power_usage(device, &s->power_mw) == NVML_SUCCESS);
     return NVML_SUCCESS;
+}
+
+// Render the temperature and power display fields at fixed widths (so the
+// ticker columns stay put), substituting a width-matched "n/a" when the
+// reading is unavailable.
+static void format_temp_field(char *buf, size_t len, const GpuSample *s) {
+    if (s->temp_ok) {
+        snprintf(buf, len, "%2u C", s->temp_c);
+    } else {
+        snprintf(buf, len, " n/a");
+    }
+}
+
+static void format_power_field(char *buf, size_t len, const GpuSample *s) {
+    if (s->power_ok) {
+        snprintf(buf, len, "%5.1f W", s->power_mw / 1000.0);
+    } else {
+        snprintf(buf, len, "    n/a");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -277,13 +425,131 @@ static unsigned long episode_work_seconds(const StateMachine *sm, const Config *
 }
 
 // ---------------------------------------------------------------------------
+// Run statistics - accumulated each poll, printed as a summary on exit
+// ---------------------------------------------------------------------------
+
+struct RunStats {
+    time_t start_time;
+    unsigned long util_samples;    // successful utilization reads
+    unsigned long failed_samples;  // utilization read failures
+    unsigned int util_min;
+    unsigned int util_max;
+    unsigned long long util_sum;
+    unsigned long temp_samples;    // samples with a valid temperature
+    unsigned int temp_min;
+    unsigned int temp_max;
+    unsigned long long temp_sum;
+    unsigned long power_samples;   // samples with a valid power reading
+    unsigned int power_min_mw;
+    unsigned int power_max_mw;
+    unsigned long long power_sum_mw;
+    unsigned long episodes;        // completed busy episodes
+    unsigned long work_secs_total; // actual work seconds across completed episodes
+};
+
+// Format a duration as "1h 23m 45s", omitting leading zero units.
+static void format_duration(char *buf, size_t len, unsigned long secs) {
+    unsigned long h = secs / 3600;
+    unsigned long m = (secs % 3600) / 60;
+    unsigned long s = secs % 60;
+    if (h > 0) {
+        snprintf(buf, len, "%luh %lum %lus", h, m, s);
+    } else if (m > 0) {
+        snprintf(buf, len, "%lum %lus", m, s);
+    } else {
+        snprintf(buf, len, "%lus", s);
+    }
+}
+
+// Fold one value into a min/max/sum triple; count is how many values the
+// triple has already seen (0 means this value initializes min and max).
+static void minmax_update(unsigned long count, unsigned int value, unsigned int *min_out, unsigned int *max_out, unsigned long long *sum_out) {
+    if (count == 0 || value < *min_out) {
+        *min_out = value;
+    }
+    if (count == 0 || value > *max_out) {
+        *max_out = value;
+    }
+    *sum_out += value;
+}
+
+static void stats_update(RunStats *st, const GpuSample *s) {
+    minmax_update(st->util_samples, s->util.gpu, &st->util_min, &st->util_max, &st->util_sum);
+    st->util_samples++;
+    if (s->temp_ok) {
+        minmax_update(st->temp_samples, s->temp_c, &st->temp_min, &st->temp_max, &st->temp_sum);
+        st->temp_samples++;
+    }
+    if (s->power_ok) {
+        minmax_update(st->power_samples, s->power_mw, &st->power_min_mw, &st->power_max_mw, &st->power_sum_mw);
+        st->power_samples++;
+    }
+}
+
+// Print the end-of-run summary. Power/temperature lines show n/a when no
+// valid reading was collected during the whole run. in_progress_work_secs
+// is the unfinished episode's work time at exit (0 = none in progress).
+static void print_run_summary(const RunStats *st, unsigned int interval_secs, unsigned long in_progress_work_secs) {
+    if (st->util_samples == 0) {
+        double dry = difftime(time(NULL), st->start_time);
+        char dry_buf[DURATION_BUF_LEN];
+        format_duration(dry_buf, sizeof(dry_buf), dry > 0 ? (unsigned long)dry : 0);
+        printf("Run summary: no samples collected in %s (%lu read failures).\n",
+               dry_buf, st->failed_samples);
+        return;
+    }
+
+    double elapsed = difftime(time(NULL), st->start_time);
+    char dur_buf[DURATION_BUF_LEN];
+    char busy_buf[DURATION_BUF_LEN];
+    format_duration(dur_buf, sizeof(dur_buf), elapsed > 0 ? (unsigned long)elapsed : 0);
+    format_duration(busy_buf, sizeof(busy_buf), st->work_secs_total);
+
+    printf("\nRun summary\n");
+    printf("  Duration:     %s (%lu samples", dur_buf, st->util_samples);
+    if (st->failed_samples > 0) {
+        printf(", %lu read failures", st->failed_samples);
+    }
+    printf(")\n");
+    printf("  Utilization:  min %u%% | avg %.1f%% | max %u%%\n",
+           st->util_min, (double)st->util_sum / st->util_samples, st->util_max);
+    if (st->power_samples > 0) {
+        printf("  Power:        min %.1f W | avg %.1f W | max %.1f W\n",
+               st->power_min_mw / 1000.0,
+               st->power_sum_mw / 1000.0 / st->power_samples,
+               st->power_max_mw / 1000.0);
+        // Rectangle-rule integral: every sample contributes its power for
+        // one poll interval, so the total is power_sum x interval.
+        printf("  Energy:       %.1f Wh\n", (double)st->power_sum_mw * interval_secs / 3.6e6);
+    } else {
+        printf("  Power:        n/a\n");
+        printf("  Energy:       n/a\n");
+    }
+    if (st->temp_samples > 0) {
+        printf("  Temperature:  min %u C | avg %.1f C | max %u C\n",
+               st->temp_min, (double)st->temp_sum / st->temp_samples, st->temp_max);
+    } else {
+        printf("  Temperature:  n/a\n");
+    }
+    if (in_progress_work_secs > 0) {
+        char prog_buf[DURATION_BUF_LEN];
+        format_duration(prog_buf, sizeof(prog_buf), in_progress_work_secs);
+        printf("  Episodes:     %lu completed (1 in progress: %s) | busy %s total\n",
+               st->episodes, prog_buf, busy_buf);
+    } else {
+        printf("  Episodes:     %lu completed | busy %s total\n",
+               st->episodes, busy_buf);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Self-test: drive the state machine with a trace shaped like a real job
 // (idle, a short blip, model load + spiky inference, then quiet) and check
 // that exactly one busy episode is detected at the expected samples.
 // ---------------------------------------------------------------------------
 
 static int run_selftest(void) {
-    const Config cfg = {50, 3, 5, 1};
+    const Config cfg = {50, 3, 5, 1, 0};
     const unsigned int trace[] = {
         0, 0, 5, 0,                          // idle desktop noise
         100, 100, 0,                         // 2-sample blip: below busy_secs, must NOT trigger
@@ -322,7 +588,7 @@ static int run_selftest(void) {
 }
 
 // ---------------------------------------------------------------------------
-// CLI
+// CLI and config file
 // ---------------------------------------------------------------------------
 
 static void print_usage(FILE *out, const char *prog) {
@@ -331,33 +597,285 @@ static void print_usage(FILE *out, const char *prog) {
             "\n"
             "Beeps when a burst of GPU work (model load, inference, render) finishes.\n"
             "\n"
-            "Options:\n"
-            "  --threshold N   busy when GPU utilization >= N%% (default %u, range 1-100)\n"
-            "  --busy-secs N   sustained high seconds before an episode starts (default %u, range 1-3600)\n"
-            "  --idle-secs N   sustained quiet seconds before work counts as done (default %u, range 1-3600)\n"
-            "  --interval N    seconds between polls (default %u, range 1-60)\n"
+            "Options:\n",
+            prog);
+    // Settings lines come from the SETTINGS table so the help can't drift
+    // from the names and ranges the parsers actually enforce.
+    for (size_t i = 0; i < NUM_SETTINGS; i++) {
+        const SettingDesc *desc = &SETTINGS[i];
+        char flag[32];
+        snprintf(flag, sizeof(flag), "--%s N", desc->name);
+        fprintf(out, "  %-15s %s (default %u, range %u-%u)\n",
+                flag, desc->help, DEFAULT_CONFIG.*(desc->field), desc->min, desc->max);
+    }
+    fprintf(out,
+            "  --config FILE   load settings from FILE (error if missing)\n"
             "  --once          print one reading and exit\n"
             "  --beep          play the notification beep and exit\n"
             "  --selftest      run the detection logic against a synthetic trace and exit\n"
-            "  -h, --help      show this help\n",
-            prog, DEFAULT_CONFIG.threshold_pct, DEFAULT_CONFIG.busy_secs,
-            DEFAULT_CONFIG.idle_secs, DEFAULT_CONFIG.interval_secs);
+            "  -h, --help      show this help\n"
+            "\n"
+            "Without --config, settings load from %s next to the executable,\n"
+            "else from the user config dir (~/.config on Linux, %%APPDATA%% on\n"
+            "Windows). File format: one key=value per line, keys named like the\n"
+            "long options; CLI flags override file values.\n",
+            CONFIG_FILE_NAME);
 }
 
-static bool parse_uint_option(int argc, char **argv, int *i, unsigned int min, unsigned int max, unsigned int *out) {
-    if (*i + 1 >= argc) {
-        fprintf(stderr, "Error: %s needs a value\n", argv[*i]);
+// Parse a whole decimal string, enforcing [min, max].
+static bool parse_uint(const char *text, unsigned int min, unsigned int max, unsigned int *out) {
+    // strtoul tolerates leading whitespace and sign characters; a whole
+    // decimal string does not (and a negated value can wrap into range
+    // where unsigned long is 32-bit, as on the Windows target).
+    if (isspace((unsigned char)text[0]) || text[0] == '+' || text[0] == '-') {
         return false;
     }
-    const char *text = argv[*i + 1];
     char *end = NULL;
     unsigned long value = strtoul(text, &end, 10);
     if (end == text || *end != '\0' || value < min || value > max) {
-        fprintf(stderr, "Error: invalid value for %s: '%s' (range %u-%u)\n", argv[*i], text, min, max);
         return false;
     }
     *out = (unsigned int)value;
-    *i += 1;
+    return true;
+}
+
+// Look up a SETTINGS entry by name ("threshold"), or NULL if unknown.
+static const SettingDesc *find_setting(const char *name) {
+    for (size_t i = 0; i < NUM_SETTINGS; i++) {
+        if (strcmp(SETTINGS[i].name, name) == 0) {
+            return &SETTINGS[i];
+        }
+    }
+    return NULL;
+}
+
+enum RunMode {
+    MODE_MONITOR,
+    MODE_ONCE,
+    MODE_BEEP,
+    MODE_SELFTEST,
+    MODE_HELP
+};
+
+// Everything the CLI said, collected before anything runs, so that bad
+// arguments are rejected up front no matter which mode they accompany.
+struct CliArgs {
+    RunMode mode;
+    const char *config_path;           // --config value, or NULL for the default lookup
+    unsigned int values[NUM_SETTINGS]; // flag values; valid where set[] is true
+    bool set[NUM_SETTINGS];            // both arrays indexed like SETTINGS
+};
+
+// Record a mode flag on args; the modes are mutually exclusive.
+static bool set_mode(CliArgs *args, const char **seen_flag, RunMode mode, const char *flag) {
+    if (*seen_flag != NULL && args->mode != mode) {
+        fprintf(stderr, "Error: '%s' conflicts with '%s'\n", flag, *seen_flag);
+        return false;
+    }
+    args->mode = mode;
+    *seen_flag = flag;
+    return true;
+}
+
+// Fill *args from argv. Prints its own message and returns false on any
+// bad argument.
+static bool parse_cli(int argc, char **argv, CliArgs *args) {
+    args->mode = MODE_MONITOR;
+    args->config_path = NULL;
+    memset(args->values, 0, sizeof(args->values));
+    memset(args->set, 0, sizeof(args->set));
+    bool want_help = false;
+    const char *mode_flag = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            want_help = true;
+        } else if (strcmp(argv[i], "--selftest") == 0) {
+            if (!set_mode(args, &mode_flag, MODE_SELFTEST, argv[i])) {
+                return false;
+            }
+        } else if (strcmp(argv[i], "--beep") == 0) {
+            if (!set_mode(args, &mode_flag, MODE_BEEP, argv[i])) {
+                return false;
+            }
+        } else if (strcmp(argv[i], "--once") == 0) {
+            if (!set_mode(args, &mode_flag, MODE_ONCE, argv[i])) {
+                return false;
+            }
+        } else if (strcmp(argv[i], "--config") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --config needs a value\n");
+                return false;
+            }
+            i += 1;
+            args->config_path = argv[i];
+        } else {
+            // Settings flag: "--<name> N" where <name> is a SETTINGS key.
+            const SettingDesc *desc = NULL;
+            if (strncmp(argv[i], "--", 2) == 0) {
+                desc = find_setting(argv[i] + 2);
+            }
+            if (desc == NULL) {
+                fprintf(stderr, "Error: unknown option '%s'\n", argv[i]);
+                print_usage(stderr, argv[0]);
+                return false;
+            }
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: %s needs a value\n", argv[i]);
+                return false;
+            }
+            const char *text = argv[i + 1];
+            unsigned int value = 0;
+            if (!parse_uint(text, desc->min, desc->max, &value)) {
+                fprintf(stderr, "Error: invalid value for %s: '%s' (range %u-%u)\n",
+                        argv[i], text, desc->min, desc->max);
+                return false;
+            }
+            args->values[desc - SETTINGS] = value;
+            args->set[desc - SETTINGS] = true;
+            i += 1;
+        }
+    }
+
+    // --help wins over any other mode flag.
+    if (want_help) {
+        args->mode = MODE_HELP;
+    }
+    return true;
+}
+
+// Trim leading/trailing whitespace in place; returns the first non-space
+// character of the result.
+static char *trim(char *s) {
+    while (isspace((unsigned char)*s)) {
+        s++;
+    }
+    char *end = s + strlen(s);
+    while (end > s && isspace((unsigned char)end[-1])) {
+        end--;
+    }
+    *end = '\0';
+    return s;
+}
+
+// Parse one config file line ("key = value", '#' comments, blank lines)
+// into *cfg. Prints a message naming the offending line and returns false
+// on any error - a typo must not silently fall back to defaults.
+static bool parse_config_line(const char *path, int line_no, char *line, Config *cfg) {
+    char *hash = strchr(line, '#');
+    if (hash != NULL) {
+        *hash = '\0';
+    }
+    char *text = trim(line);
+    if (*text == '\0') {
+        return true;
+    }
+    char *eq = strchr(text, '=');
+    if (eq == NULL) {
+        fprintf(stderr, "Error: %s line %d: expected key=value\n", path, line_no);
+        return false;
+    }
+    *eq = '\0';
+    const char *key = trim(text);
+    const char *value = trim(eq + 1);
+    const SettingDesc *desc = find_setting(key);
+    if (desc == NULL) {
+        fprintf(stderr, "Error: %s line %d: unknown key '%s'\n", path, line_no, key);
+        return false;
+    }
+    unsigned int parsed = 0;
+    if (!parse_uint(value, desc->min, desc->max, &parsed)) {
+        fprintf(stderr, "Error: %s line %d: invalid value for '%s': '%s' (range %u-%u)\n",
+                path, line_no, key, value, desc->min, desc->max);
+        return false;
+    }
+    cfg->*(desc->field) = parsed;
+    return true;
+}
+
+// Result of trying to load one config file path.
+enum ConfigLoadResult {
+    CONFIG_LOADED,    // opened and parsed cleanly
+    CONFIG_NOT_FOUND, // no file at this path
+    CONFIG_INVALID    // exists but unreadable or had errors (already reported)
+};
+
+// Apply the settings from one config file onto *cfg.
+static ConfigLoadResult load_config_file(const char *path, Config *cfg) {
+    FILE *f = fopen(path, "r");
+    if (f == NULL) {
+        // Only a genuinely absent file counts as not-found; an existing
+        // file we cannot open must not silently fall back to a
+        // lower-precedence config.
+        if (errno == ENOENT || errno == ENOTDIR) {
+            return CONFIG_NOT_FOUND;
+        }
+        fprintf(stderr, "Error: cannot read config file '%s': %s\n", path, strerror(errno));
+        return CONFIG_INVALID;
+    }
+    char line[CONFIG_LINE_BUF_LEN];
+    int line_no = 0;
+    bool ok = true;
+    while (ok && fgets(line, sizeof(line), f) != NULL) {
+        line_no++;
+        // A chunk without a newline that isn't the final line means fgets
+        // split a longer physical line; parsing the fragments would reject
+        // a valid file with a wrong line number.
+        if (strchr(line, '\n') == NULL && !feof(f)) {
+            fprintf(stderr, "Error: %s line %d: line too long (max %zu characters)\n",
+                    path, line_no, sizeof(line) - 1);
+            ok = false;
+            break;
+        }
+        ok = parse_config_line(path, line_no, line, cfg);
+    }
+    // A read failure ends the fgets loop just like EOF does; without this
+    // check a directory or a failing disk would count as a clean load.
+    if (ok && ferror(f)) {
+        fprintf(stderr, "Error: %s: read failed: %s\n", path, strerror(errno));
+        ok = false;
+    }
+    fclose(f);
+    return ok ? CONFIG_LOADED : CONFIG_INVALID;
+}
+
+// Find and apply the config file onto *cfg. An explicit --config path
+// must load; without one, the search tries gpu_monitor.conf next to the
+// executable and then in the user config dir, skipping missing files.
+// On success *loaded holds the applied path ("" if none was found).
+// Returns false on a fatal config error (already reported).
+static bool apply_config(const char *cli_path, Config *cfg, char *loaded, size_t len) {
+    if (cli_path != NULL) {
+        ConfigLoadResult result = load_config_file(cli_path, cfg);
+        if (result == CONFIG_NOT_FOUND) {
+            fprintf(stderr, "Error: cannot open config file '%s'\n", cli_path);
+        }
+        if (result != CONFIG_LOADED) {
+            return false;
+        }
+        snprintf(loaded, len, "%s", cli_path);
+        return true;
+    }
+
+    // Search locations in precedence order. Each entry is a pointer to
+    // one of the platform shims, which fill in a directory with its
+    // trailing separator.
+    bool (*const candidate_dirs[])(char *, size_t) = {executable_dir, user_config_dir};
+    for (size_t i = 0; i < sizeof(candidate_dirs) / sizeof(candidate_dirs[0]); i++) {
+        if (!candidate_dirs[i](loaded, len)) {
+            continue;
+        }
+        size_t used = strlen(loaded);
+        snprintf(loaded + used, len - used, "%s", CONFIG_FILE_NAME);
+        ConfigLoadResult result = load_config_file(loaded, cfg);
+        if (result == CONFIG_INVALID) {
+            return false;
+        }
+        if (result == CONFIG_LOADED) {
+            return true;
+        }
+    }
+    loaded[0] = '\0';
     return true;
 }
 
@@ -429,40 +947,53 @@ static void log_event(const char *fmt, ...) {
 }
 
 int main(int argc, char **argv) {
-    Config cfg = DEFAULT_CONFIG;
-    bool once = false;
+    CliArgs args;
+    if (!parse_cli(argc, argv, &args)) {
+        return 1;
+    }
 
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            print_usage(stdout, argv[0]);
-            return 0;
-        } else if (strcmp(argv[i], "--selftest") == 0) {
-            return run_selftest();
-        } else if (strcmp(argv[i], "--beep") == 0) {
-            notify_beep();
-            return 0;
-        } else if (strcmp(argv[i], "--once") == 0) {
-            once = true;
-        } else if (strcmp(argv[i], "--threshold") == 0) {
-            if (!parse_uint_option(argc, argv, &i, 1, 100, &cfg.threshold_pct)) {
-                return 1;
-            }
-        } else if (strcmp(argv[i], "--busy-secs") == 0) {
-            if (!parse_uint_option(argc, argv, &i, 1, 3600, &cfg.busy_secs)) {
-                return 1;
-            }
-        } else if (strcmp(argv[i], "--idle-secs") == 0) {
-            if (!parse_uint_option(argc, argv, &i, 1, 3600, &cfg.idle_secs)) {
-                return 1;
-            }
-        } else if (strcmp(argv[i], "--interval") == 0) {
-            if (!parse_uint_option(argc, argv, &i, 1, 60, &cfg.interval_secs)) {
-                return 1;
-            }
-        } else {
-            fprintf(stderr, "Error: unknown option '%s'\n", argv[i]);
-            print_usage(stderr, argv[0]);
+    if (args.mode == MODE_HELP) {
+        print_usage(stdout, argv[0]);
+        return 0;
+    }
+
+    // Settings and --config only affect the monitoring modes; accepting
+    // them for --beep/--selftest would silently test something else.
+    if (args.mode == MODE_BEEP || args.mode == MODE_SELFTEST) {
+        const char *mode_name = (args.mode == MODE_BEEP) ? "--beep" : "--selftest";
+        if (args.config_path != NULL) {
+            fprintf(stderr, "Error: --config has no effect with %s\n", mode_name);
             return 1;
+        }
+        for (size_t i = 0; i < NUM_SETTINGS; i++) {
+            if (args.set[i]) {
+                fprintf(stderr, "Error: --%s has no effect with %s\n", SETTINGS[i].name, mode_name);
+                return 1;
+            }
+        }
+    }
+
+    if (args.mode == MODE_SELFTEST) {
+        return run_selftest();
+    }
+    if (args.mode == MODE_BEEP) {
+        if (!notify_beep(true)) {
+            fprintf(stderr, "Error: beep failed\n");
+            return 1;
+        }
+        return 0;
+    }
+
+    // Monitor / once: assemble the effective Config in documented
+    // precedence order - defaults, then config file, then CLI flags.
+    Config cfg = DEFAULT_CONFIG;
+    char config_path[PATH_BUF_LEN];
+    if (!apply_config(args.config_path, &cfg, config_path, sizeof(config_path))) {
+        return 1;
+    }
+    for (size_t i = 0; i < NUM_SETTINGS; i++) {
+        if (args.set[i]) {
+            cfg.*(SETTINGS[i].field) = args.values[i];
         }
     }
 
@@ -477,9 +1008,9 @@ int main(int argc, char **argv) {
     }
 
     nvmlDevice_t device = NULL;
-    rc = nvml.get_handle_by_index(0, &device);
+    rc = nvml.get_handle_by_index(cfg.gpu_index, &device);
     if (rc != NVML_SUCCESS) {
-        fprintf(stderr, "Error: no GPU at index 0: %s\n", nvml.error_string(rc));
+        fprintf(stderr, "Error: no GPU at index %u: %s\n", cfg.gpu_index, nvml.error_string(rc));
         nvml.shutdown();
         return 1;
     }
@@ -491,22 +1022,33 @@ int main(int argc, char **argv) {
         snprintf(gpu_name, sizeof(gpu_name), "Unknown GPU");
     }
 
-    if (once) {
-        nvmlUtilization_t util;
-        unsigned int temp_c;
-        unsigned int power_mw;
-        rc = read_gpu_sample(device, &util, &temp_c, &power_mw);
+    if (args.mode == MODE_ONCE) {
+        // Name the loaded config on stderr: the reading on stdout stays a
+        // single machine-readable line, but a config silently steering
+        // gpu-index would otherwise be invisible in this mode.
+        if (config_path[0] != '\0') {
+            fprintf(stderr, "Config: %s\n", config_path);
+        }
+        GpuSample sample;
+        rc = read_gpu_sample(device, &sample);
         if (rc != NVML_SUCCESS) {
             fprintf(stderr, "Error: utilization read failed: %s\n", nvml.error_string(rc));
             nvml.shutdown();
             return 1;
         }
-        printf("%s: util %u%% | %u C | %.1f W\n", gpu_name, util.gpu, temp_c, power_mw / 1000.0);
+        char temp_buf[SENSOR_BUF_LEN];
+        char power_buf[SENSOR_BUF_LEN];
+        format_temp_field(temp_buf, sizeof(temp_buf), &sample);
+        format_power_field(power_buf, sizeof(power_buf), &sample);
+        printf("%s: util %u%% | %s | %s\n", gpu_name, sample.util.gpu, temp_buf, power_buf);
         nvml.shutdown();
         return 0;
     }
 
     printf("GPU Monitor %s\n", VERSION);
+    if (config_path[0] != '\0') {
+        printf("Config: %s\n", config_path);
+    }
     printf("GPU: %s\n", gpu_name);
     printf("Busy: util >= %u%% for %us | Done: util < %u%% for %us | Poll: %us\n",
            cfg.threshold_pct, cfg.busy_secs, cfg.threshold_pct, cfg.idle_secs, cfg.interval_secs);
@@ -515,20 +1057,21 @@ int main(int argc, char **argv) {
     signal(SIGINT, handle_sigint);
 
     StateMachine sm = {};
+    RunStats stats = {};
+    stats.start_time = time(NULL);
     char clock_buf[CLOCK_BUF_LEN];
     char line_buf[LINE_BUF_LEN];
     int last_util_rc = NVML_SUCCESS;
 
     while (!g_stop) {
-        nvmlUtilization_t util;
-        unsigned int temp_c;
-        unsigned int power_mw;
-        rc = read_gpu_sample(device, &util, &temp_c, &power_mw);
+        GpuSample sample;
+        rc = read_gpu_sample(device, &sample);
         if (rc != NVML_SUCCESS) {
             // Transient driver hiccup (or GPU reset): report it and keep
             // polling rather than dying mid-watch. Log only when the error
             // changes, so a sustained failure doesn't scroll one identical
             // line per poll.
+            stats.failed_samples++;
             if (rc != last_util_rc) {
                 log_event("Utilization read failed: %s", nvml.error_string(rc));
                 last_util_rc = rc;
@@ -541,25 +1084,38 @@ int main(int argc, char **argv) {
             last_util_rc = NVML_SUCCESS;
         }
 
-        Event ev = state_machine_update(&sm, util.gpu, &cfg);
+        stats_update(&stats, &sample);
+        Event ev = state_machine_update(&sm, sample.util.gpu, &cfg);
 
         if (ev == EVENT_BUSY_START) {
-            log_event("GPU busy - work started (util %u%%)", util.gpu);
+            log_event("GPU busy - work started (util %u%%)", sample.util.gpu);
         } else if (ev == EVENT_WORK_DONE) {
             unsigned long work_secs = episode_work_seconds(&sm, &cfg);
-            log_event("Work done - busy for %lum %02lus", work_secs / 60, work_secs % 60);
-            notify_beep();
+            stats.episodes++;
+            stats.work_secs_total += work_secs;
+            char dur_buf[DURATION_BUF_LEN];
+            format_duration(dur_buf, sizeof(dur_buf), work_secs);
+            log_event("Work done - busy for %s", dur_buf);
+            notify_beep(false);
         }
 
+        char temp_buf[SENSOR_BUF_LEN];
+        char power_buf[SENSOR_BUF_LEN];
+        format_temp_field(temp_buf, sizeof(temp_buf), &sample);
+        format_power_field(power_buf, sizeof(power_buf), &sample);
         format_clock(clock_buf, sizeof(clock_buf));
-        snprintf(line_buf, sizeof(line_buf), "[%s] util %3u%% | %2u C | %5.1f W | %s",
-                 sm.busy ? "BUSY" : "IDLE", util.gpu, temp_c, power_mw / 1000.0, clock_buf);
+        snprintf(line_buf, sizeof(line_buf), "[%s] util %3u%% | %s | %s | %s",
+                 sm.busy ? "BUSY" : "IDLE", sample.util.gpu, temp_buf, power_buf, clock_buf);
         print_ticker_line(line_buf);
 
         sleep_until_stop(cfg.interval_secs * 1000);
     }
 
     printf("\nStopped.\n");
+    // Work time of an unfinished episode, excluding its current quiet
+    // tail - the same convention episode_work_seconds() uses.
+    unsigned long in_progress_secs = sm.busy ? (sm.busy_samples - sm.quiet_count) * cfg.interval_secs : 0;
+    print_run_summary(&stats, cfg.interval_secs, in_progress_secs);
     nvml.shutdown();
     return 0;
 }

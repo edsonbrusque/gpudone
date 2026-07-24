@@ -18,10 +18,11 @@ The Windows .exe is runnable from PowerShell at `\\wsl.localhost\Ubuntu\home\bru
 
 Everything is in `src/gpu_monitor.cpp`, top to bottom:
 
-- **Platform shims** (`#ifdef _WIN32`): library loading (`LoadLibraryA`/`dlopen`), `sleep_ms`, `notify_beep` (Win32 `Beep()` on Windows; `powershell.exe` interop beep under WSL, `\a` on bare Linux).
-- **NVML subset**: the needed entry points are declared in-source and resolved at runtime from the driver's library — no `nvml.h`, no CUDA toolkit, no import libs.
+- **Platform shims** (`#ifdef _WIN32`): library loading (`LoadLibraryExA` with a System32-only search / `dlopen`), `sleep_ms`, `executable_dir`/`user_config_dir` (config file lookup), `notify_beep` (Win32 `Beep()` on Windows; `powershell.exe` interop beep under WSL, `\a` on bare Linux).
+- **NVML subset**: the needed entry points are declared in-source and resolved at runtime from the driver's library — no `nvml.h`, no CUDA toolkit, no import libs. Temperature and power are optional (missing entry points or failed reads show `n/a` and stay out of the statistics; `GpuSample` carries per-field `_ok` flags).
 - **State machine**: `state_machine_update()` is a pure function of (state, sample, config) so `run_selftest()` can drive it with a synthetic trace; `main()` drives it with live data.
-- **CLI + main loop**: hand-rolled flag parsing, `\r`-ticker status line, timestamped event lines.
+- **Run statistics**: `RunStats` accumulates min/max/sum per poll plus episode totals; `print_run_summary()` prints the block on Ctrl+C. Energy is derived at print time (`power_sum x interval`), not accumulated.
+- **CLI + config + main loop**: the `SETTINGS[]` table (flag name = config key, help text, range, pointer-to-member into `Config`) single-sources the CLI parser, the `gpu_monitor.conf` parser, and the help text. `parse_cli()` collects everything into `CliArgs` before dispatch; config precedence is defaults < file (`--config`, else exe dir, else user dir) < flags. File parsing is strict: an unknown key, bad value, over-long line, or unreadable file aborts with a specific error.
 
 ## Gotchas
 
@@ -29,7 +30,8 @@ Everything is in `src/gpu_monitor.cpp`, top to bottom:
 - Windows target links `-static -static-libgcc -static-libstdc++` so the .exe has no MinGW DLL dependencies. Keep it that way.
 - Runtime strings are **plain ASCII** (no degree symbol) — Windows console codepages mangle UTF-8.
 - The ticker uses `\r` + fixed-width padding (`TICKER_WIDTH`), deliberately no ANSI escapes, so it renders correctly even in legacy conhost.
-- Detection tuning insight (from live measurements on the RTX 3070): VRAM stays allocated after work finishes (resident model), so memory is useless as a completion signal; utilization bounces 0-100 mid-job, hence the sustained-quiet-window design. Idle baseline: ~0-11% util, ~26 W.
+- Detection tuning insight (from live measurements on the RTX 3070): VRAM stays allocated after work finishes (resident model), so memory is useless as a completion signal; utilization bounces 0-100 mid-job, hence the sustained-quiet-window design. Idle baseline: ~0-11% util, ~26 W (post-job ambient can touch ~26% util). Defaults (30% / 3 s / 10 s) validated on a real 1h07m model-load + inference job: one episode, beep at the true end.
+- A stray `gpu_monitor.conf` next to the binary changes behavior silently for anyone who missed the banner line — don't leave test configs in `bin/`.
 
 ## Session memory
 
