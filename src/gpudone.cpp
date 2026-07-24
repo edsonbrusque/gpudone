@@ -1,8 +1,8 @@
-// gpu_monitor - beeps when GPU work completes.
+// gpudone - beeps when GPU work completes.
 //
 // Watches GPU utilization via NVML and detects work episodes with a
 // time-debounced state machine: an episode starts when utilization stays
-// above the threshold, and ends (with a notification beep) only after it
+// at or above the threshold, and ends (with a notification beep) only after it
 // stays below the threshold for a sustained quiet window. The quiet window
 // is what absorbs the 0-100% utilization bounces between kernels during
 // real work (model loading, inference batches), so the beep fires once,
@@ -32,6 +32,9 @@
 #include <unistd.h>
 #endif
 
+// Display name for the banner and --version; argv[0] is used where the
+// point is to echo back how the user actually invoked the tool.
+static const char *PROGRAM_NAME = "gpudone";
 static const char *VERSION = "0.1.0-dev";
 
 // ---------------------------------------------------------------------------
@@ -75,7 +78,7 @@ static const size_t NUM_SETTINGS = sizeof(SETTINGS) / sizeof(SETTINGS[0]);
 
 // Config file name searched for next to the executable and in the user
 // config dir (see apply_config()).
-static const char *CONFIG_FILE_NAME = "gpu_monitor.conf";
+static const char *CONFIG_FILE_NAME = "gpudone.conf";
 
 // Width the status ticker line is padded to, so that a shorter line
 // printed with \r fully overwrites a longer one without ANSI escapes
@@ -591,6 +594,12 @@ static int run_selftest(void) {
 // CLI and config file
 // ---------------------------------------------------------------------------
 
+// The identity line shared by --version and the monitor-mode banner, so
+// the two cannot drift if the format ever gains a prefix or build suffix.
+static void print_version(void) {
+    printf("%s %s\n", PROGRAM_NAME, VERSION);
+}
+
 static void print_usage(FILE *out, const char *prog) {
     fprintf(out,
             "Usage: %s [options]\n"
@@ -614,6 +623,7 @@ static void print_usage(FILE *out, const char *prog) {
             "  --beep          play the notification beep and exit\n"
             "  --selftest      run the detection logic against a synthetic trace and exit\n"
             "  -h, --help      show this help\n"
+            "  --version       show the version and exit\n"
             "\n"
             "Without --config, settings load from %s next to the executable,\n"
             "else from the user config dir (~/.config on Linux, %%APPDATA%% on\n"
@@ -654,7 +664,8 @@ enum RunMode {
     MODE_ONCE,
     MODE_BEEP,
     MODE_SELFTEST,
-    MODE_HELP
+    MODE_HELP,
+    MODE_VERSION
 };
 
 // Everything the CLI said, collected before anything runs, so that bad
@@ -685,11 +696,14 @@ static bool parse_cli(int argc, char **argv, CliArgs *args) {
     memset(args->values, 0, sizeof(args->values));
     memset(args->set, 0, sizeof(args->set));
     bool want_help = false;
+    bool want_version = false;
     const char *mode_flag = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             want_help = true;
+        } else if (strcmp(argv[i], "--version") == 0) {
+            want_version = true;
         } else if (strcmp(argv[i], "--selftest") == 0) {
             if (!set_mode(args, &mode_flag, MODE_SELFTEST, argv[i])) {
                 return false;
@@ -737,9 +751,12 @@ static bool parse_cli(int argc, char **argv, CliArgs *args) {
         }
     }
 
-    // --help wins over any other mode flag.
+    // --help and --version only print and exit, so they override any other
+    // mode flag rather than conflicting with it; --help wins over --version.
     if (want_help) {
         args->mode = MODE_HELP;
+    } else if (want_version) {
+        args->mode = MODE_VERSION;
     }
     return true;
 }
@@ -840,7 +857,7 @@ static ConfigLoadResult load_config_file(const char *path, Config *cfg) {
 }
 
 // Find and apply the config file onto *cfg. An explicit --config path
-// must load; without one, the search tries gpu_monitor.conf next to the
+// must load; without one, the search tries gpudone.conf next to the
 // executable and then in the user config dir, skipping missing files.
 // On success *loaded holds the applied path ("" if none was found).
 // Returns false on a fatal config error (already reported).
@@ -957,6 +974,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (args.mode == MODE_VERSION) {
+        print_version();
+        return 0;
+    }
+
     // Settings and --config only affect the monitoring modes; accepting
     // them for --beep/--selftest would silently test something else.
     if (args.mode == MODE_BEEP || args.mode == MODE_SELFTEST) {
@@ -1045,7 +1067,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    printf("GPU Monitor %s\n", VERSION);
+    print_version();
     if (config_path[0] != '\0') {
         printf("Config: %s\n", config_path);
     }

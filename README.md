@@ -1,23 +1,23 @@
-# GPU Monitor
+# gpudone
 
-Beeps when your GPU finishes a burst of work — model load, inference, render.
+Beeps when your NVIDIA GPU finishes a burst of work — model load, inference, render.
 
-Point your long-running GPU job at the machine, start `gpu_monitor`, and walk away: when utilization has been quiet for a sustained window after a busy episode, you get a two-tone beep. The detection is time-debounced, so the 0–100% utilization bounces between kernels during real work (visible in any Afterburner chart) don't cause false "done" alerts.
+Point your long-running GPU job at the machine, start `gpudone`, and walk away: when utilization has been quiet for a sustained window after a busy episode, you get a two-tone beep. The detection is time-debounced, so the 0-100% utilization bounces between kernels during real work (visible in any Afterburner chart) don't cause false "done" alerts.
 
-One codebase, runs natively on **Windows**, **Linux**, and **WSL**. Zero dependencies — NVML is loaded at runtime from the NVIDIA driver itself (`nvml.dll` / `libnvidia-ml.so.1`), no CUDA toolkit needed.
+**NVIDIA GPUs only** — detection runs on NVML, and one GPU is watched at a time (`--gpu-index`). One codebase, runs natively on **Windows**, **Linux**, and **WSL**. Zero dependencies: NVML is loaded at runtime from the NVIDIA driver itself (`nvml.dll` / `libnvidia-ml.so.1`), no CUDA toolkit needed.
 
 ## Quick start
 
 ```bash
-./build.sh                  # builds bin/linux/gpu_monitor and bin/windows/gpu_monitor.exe
+./build.sh                  # builds bin/linux/gpudone and bin/windows/gpudone.exe
 ./build.sh linux            # Linux target only (no mingw needed)
-./bin/linux/gpu_monitor     # in WSL/Linux
+./bin/linux/gpudone         # in WSL/Linux
 ```
 
 On Windows (PowerShell or cmd):
 
 ```powershell
-bin\windows\gpu_monitor.exe
+bin\windows\gpudone.exe
 ```
 
 Requires g++ for the Linux target and x86_64-w64-mingw32-g++ (mingw-w64) for the Windows cross-build.
@@ -25,7 +25,7 @@ Requires g++ for the Linux target and x86_64-w64-mingw32-g++ (mingw-w64) for the
 ## Usage
 
 ```
-gpu_monitor [options]
+gpudone [options]
   --threshold N   busy when GPU utilization >= N% (default 30, range 1-100)
   --busy-secs N   sustained high seconds before an episode starts (default 3, range 1-3600)
   --idle-secs N   sustained quiet seconds before work counts as done (default 10, range 1-3600)
@@ -36,14 +36,15 @@ gpu_monitor [options]
   --beep          play the notification beep and exit
   --selftest      run the detection logic against a synthetic trace and exit
   -h, --help      show this help
+  --version       show the version and exit
 
-Without --config, settings load from gpu_monitor.conf next to the executable,
+Without --config, settings load from gpudone.conf next to the executable,
 else from the user config dir (~/.config on Linux, %APPDATA% on
 Windows). File format: one key=value per line, keys named like the
 long options; CLI flags override file values.
 ```
 
-Settings can also live in a `gpu_monitor.conf` file — one `key=value` per line (`#` comments allowed), keys named like the long options:
+Settings can also live in a `gpudone.conf` file — one `key=value` per line (`#` comments allowed), keys named like the long options:
 
 ```ini
 # fire later for jobs with long natural pauses
@@ -51,7 +52,7 @@ idle-secs = 30
 interval = 2
 ```
 
-The file is searched next to the executable first, then in the user config dir (`~/.config/gpu_monitor.conf` — or `$XDG_CONFIG_HOME/gpu_monitor.conf` if set — on Linux, `%APPDATA%\gpu_monitor.conf` on Windows); CLI flags override file values.
+The file is searched next to the executable first, then in the user config dir (`~/.config/gpudone.conf` — or `$XDG_CONFIG_HOME/gpudone.conf` if set — on Linux, `%APPDATA%\gpudone.conf` on Windows); CLI flags override file values.
 
 While running, a one-line ticker shows state, utilization, temperature, and power:
 
@@ -75,7 +76,6 @@ Run summary
 
 Under WSL the beep is routed to the Windows side via `powershell.exe` interop; on bare Linux it falls back to the terminal bell.
 
-## Notes
+## License
 
-- Monitors one GPU at a time (`--gpu-index`, default 0).
-- NVIDIA GPUs only (NVML). See [CLAUDE.md](CLAUDE.md) for architecture and development notes.
+MIT — see [LICENSE](LICENSE). Architecture and development notes are in [CLAUDE.md](CLAUDE.md).
