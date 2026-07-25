@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="600" height="452" viewBox="0 0 600 452" role="img" aria-label="gpudone console output: startup banner, busy and work-done events, live ticker, and the Ctrl+C run summary">
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="473" viewBox="0 0 600 473" role="img" aria-label="gpudone console output: startup banner, busy and work-done events, live ticker, and the Ctrl+C run summary">
 
   <!-- Window -->
-  <rect x="0.5" y="0.5" width="599" height="451" rx="8" fill="#0c0c0c" stroke="#2f2f36"/>
+  <rect x="0.5" y="0.5" width="599" height="472" rx="8" fill="#0c0c0c" stroke="#2f2f36"/>
   <path d="M0.5 8.5a8 8 0 0 1 8-8h583a8 8 0 0 1 8 8V34H0.5z" fill="#1b1b20" stroke="#2f2f36"/>
   <text x="18" y="22" font-family="'Segoe UI',system-ui,sans-serif" font-size="12" fill="#9a9aa3">Windows PowerShell</text>
 
@@ -25,23 +25,24 @@
     <text x="22" y="64" xml:space="preserve">PS C:\gpudone\bin\windows&gt; <tspan fill="#f9f1a5">.\gpudone.exe</tspan></text>
 
     <text x="22" y="85" xml:space="preserve">gpudone 0.1.0-dev</text>
-    <text x="22" y="106" xml:space="preserve">GPU: NVIDIA GeForce RTX 3070</text>
+    <text x="22" y="106" xml:space="preserve">GPU: NVIDIA GeForce RTX 3070 (8.0 GiB)</text>
     <text x="22" y="127" xml:space="preserve">Busy: util &gt;= 30% for 3s | Done: util &lt; 30% for 10s | Poll: 1s</text>
     <text x="22" y="148" xml:space="preserve">Press Ctrl+C to stop.</text>
 
     <text x="22" y="169" xml:space="preserve">[18:23:23] GPU busy - work started (util 99%)</text>
     <text x="22" y="190" xml:space="preserve">[18:43:02] Work done - busy for 19m 17s</text>
-    <text x="22" y="211" xml:space="preserve">[IDLE] util  18% | 46 C |  27.1 W | 18:43:19</text>
+    <text x="22" y="211" xml:space="preserve">[IDLE] util  18% |  6.2 GiB | 46 C |  27.1 W | 18:43:19</text>
     <text x="22" y="232" xml:space="preserve">Stopped.</text>
 
     <text x="22" y="274" xml:space="preserve">Run summary</text>
     <text x="22" y="295" xml:space="preserve">  Duration:     19m 59s (1183 samples)</text>
     <text x="22" y="316" xml:space="preserve">  Utilization:  min 0% | avg 73.4% | max 100%</text>
-    <text x="22" y="337" xml:space="preserve">  Power:        min 26.4 W | avg 171.4 W | max 220.0 W</text>
-    <text x="22" y="358" xml:space="preserve">  Energy:       56.3 Wh</text>
-    <text x="22" y="379" xml:space="preserve">  Temperature:  min 46 C | avg 65.0 C | max 70 C</text>
-    <text x="22" y="400" xml:space="preserve">  Episodes:     1 completed | busy 19m 17s total</text>
+    <text x="22" y="337" xml:space="preserve">  Memory:       min 0.4 GiB | avg 6.1 GiB | max 6.2 GiB</text>
+    <text x="22" y="358" xml:space="preserve">  Power:        min 26.4 W | avg 171.4 W | max 220.0 W</text>
+    <text x="22" y="379" xml:space="preserve">  Energy:       56.3 Wh</text>
+    <text x="22" y="400" xml:space="preserve">  Temperature:  min 46 C | avg 65.0 C | max 70 C</text>
+    <text x="22" y="421" xml:space="preserve">  Episodes:     1 completed | busy 19m 17s total</text>
 
-    <text x="22" y="421" xml:space="preserve">PS C:\gpudone\bin\windows&gt; <tspan fill="#8a8a93">&#x2588;</tspan></text>
+    <text x="22" y="442" xml:space="preserve">PS C:\gpudone\bin\windows&gt; <tspan fill="#8a8a93">&#x2588;</tspan></text>
   </g>
 </svg>

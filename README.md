@@ -58,11 +58,13 @@ interval = 2
 
 The file is searched next to the executable first, then in the user config dir (`~/.config/gpudone.conf` — or `$XDG_CONFIG_HOME/gpudone.conf` if set — on Linux, `%APPDATA%\gpudone.conf` on Windows); CLI flags override file values.
 
-While running, a one-line ticker shows state, utilization, temperature, and power:
+While running, a one-line ticker shows state, utilization, VRAM in use, temperature, and power:
 
 ```
-[BUSY] util  87% | 62 C | 214.3 W | 14:32:05
+[BUSY] util  87% |  6.2 GiB | 62 C | 214.3 W | 14:32:05
 ```
+
+Total VRAM is printed once in the startup banner, so the ticker carries only the used figure. That figure is device-wide — every process on the card counts towards it, not just your job — and it includes the driver's reserved block, so it reads a couple of hundred MiB above the `Used` line in `nvidia-smi`.
 
 State transitions are logged as timestamped lines; "work done" reports how long the episode lasted and beeps. Ctrl+C stops the monitor and prints a run summary:
 
@@ -70,6 +72,7 @@ State transitions are logged as timestamped lines; "work done" reports how long 
 Run summary
   Duration:     19m 59s (1183 samples)
   Utilization:  min 0% | avg 73.4% | max 100%
+  Memory:       min 0.4 GiB | avg 6.1 GiB | max 6.2 GiB
   Power:        min 26.4 W | avg 171.4 W | max 220.0 W
   Energy:       56.3 Wh
   Temperature:  min 46 C | avg 65.0 C | max 70 C
@@ -79,6 +82,8 @@ Run summary
 **How detection works:** IDLE -> BUSY when utilization stays at/above the threshold for `busy-secs` (filters desktop blips); BUSY -> beep -> IDLE only after utilization stays below the threshold for `idle-secs` straight (absorbs the spiky gaps during real work). Model loading and inference merge into one episode; the beep lands when everything is actually finished. If your workload has natural pauses longer than `idle-secs`, raise it.
 
 Under WSL the beep is routed to the Windows side via `powershell.exe` interop; on bare Linux it falls back to the terminal bell.
+
+**Stopping the Windows build:** Ctrl+C works from a real console — Windows Terminal, PowerShell, or `cmd`. Some embedded terminals, VS Code's integrated terminal among them, deliver Ctrl+C as a POSIX signal to the WSL side instead, and that never reaches the Windows process: the shell returns to a prompt while `gpudone.exe` keeps running and printing. Use `./bin/linux/gpudone` in those terminals, or stop a stray instance with `taskkill.exe /IM gpudone.exe /F`.
 
 ## License
 

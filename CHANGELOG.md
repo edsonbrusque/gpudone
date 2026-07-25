@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- VRAM usage: the ticker shows memory in use, the startup banner shows the card's total capacity, and the Ctrl+C summary reports min/avg/max. The figure is device-wide, so every process on the card counts towards it, and it includes the driver's reserved block — it reads a couple of hundred MiB above the `Used` line in `nvidia-smi`. Drivers whose NVML lacks the memory entry point show `n/a`, as with temperature and power.
+
+### Changed
+
+- The `--once` line gained the memory field, in the same position the ticker uses (directly after utilization). Scripts reading that line by field position need adjusting.
+
 ## v0.1.0 — 2026-07-25 21:18 UTC
 
 First release.

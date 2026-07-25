@@ -83,7 +83,10 @@ static const char *CONFIG_FILE_NAME = "gpudone.conf";
 // Width the status ticker line is padded to, so that a shorter line
 // printed with \r fully overwrites a longer one without ANSI escapes
 // (plain \r + padding works in every console, including old conhost).
-static const int TICKER_WIDTH = 52;
+// Must stay above the longest line the loop can emit: state, util, memory,
+// temperature, power, and clock currently reach 55 characters. Re-measure
+// when a field is added or widened rather than assuming the margin holds.
+static const int TICKER_WIDTH = 60;
 
 // Notification sound: two rising tones, "work done". Single source of
 // truth for the Windows and WSL beep paths (bare Linux falls back to
@@ -261,6 +264,23 @@ typedef struct {
     unsigned int memory; // percent of time memory was being read or written
 } nvmlUtilization_t;
 
+// Device-wide VRAM accounting, in bytes. This is the v1 layout: newer
+// drivers also export nvmlDeviceGetMemoryInfo_v2, whose struct starts with
+// a version field, so binding that symbol to this struct would compile and
+// then silently misread. Resolve the unsuffixed name only.
+//
+// v1 defines used as total - free, which folds in the driver's reserved
+// block (~260 MiB on a 16 GiB card). nvidia-smi reports that block on its
+// own Reserved line, so its Used figure reads that much lower than ours.
+// Matching it would mean the v2 struct and its caller-set version field -
+// not worth a second code path for a fixed offset that doesn't change
+// whether a job fits on the card.
+typedef struct {
+    unsigned long long total;
+    unsigned long long free;
+    unsigned long long used;
+} nvmlMemory_t;
+
 static const int NVML_SUCCESS = 0;
 static const int NVML_TEMPERATURE_GPU = 0;
 
@@ -271,6 +291,7 @@ typedef int (*nvmlDeviceGetName_fn)(nvmlDevice_t, char *, unsigned int);
 typedef int (*nvmlDeviceGetUtilizationRates_fn)(nvmlDevice_t, nvmlUtilization_t *);
 typedef int (*nvmlDeviceGetTemperature_fn)(nvmlDevice_t, int, unsigned int *);
 typedef int (*nvmlDeviceGetPowerUsage_fn)(nvmlDevice_t, unsigned int *);
+typedef int (*nvmlDeviceGetMemoryInfo_fn)(nvmlDevice_t, nvmlMemory_t *);
 typedef const char *(*nvmlErrorString_fn)(int);
 
 static struct {
@@ -281,6 +302,7 @@ static struct {
     nvmlDeviceGetUtilizationRates_fn get_utilization;
     nvmlDeviceGetTemperature_fn get_temperature;
     nvmlDeviceGetPowerUsage_fn get_power_usage;
+    nvmlDeviceGetMemoryInfo_fn get_memory_info;
     nvmlErrorString_fn error_string;
 } nvml;
 
@@ -308,11 +330,12 @@ static bool load_nvml(void) {
     nvml.get_utilization = (nvmlDeviceGetUtilizationRates_fn)library_symbol(lib, "nvmlDeviceGetUtilizationRates");
     nvml.get_temperature = (nvmlDeviceGetTemperature_fn)library_symbol(lib, "nvmlDeviceGetTemperature");
     nvml.get_power_usage = (nvmlDeviceGetPowerUsage_fn)library_symbol(lib, "nvmlDeviceGetPowerUsage");
+    nvml.get_memory_info = (nvmlDeviceGetMemoryInfo_fn)library_symbol(lib, "nvmlDeviceGetMemoryInfo");
     nvml.error_string = (nvmlErrorString_fn)library_symbol(lib, "nvmlErrorString");
 
-    // Temperature and power are display/statistics extras: if the driver's
-    // library lacks them, the tool still runs and shows n/a for those
-    // fields. Everything else is required.
+    // Temperature, power, and memory are display/statistics extras: if the
+    // driver's library lacks them, the tool still runs and shows n/a for
+    // those fields. Everything else is required.
     if (nvml.init == NULL || nvml.shutdown == NULL || nvml.get_handle_by_index == NULL ||
         nvml.get_name == NULL || nvml.get_utilization == NULL || nvml.error_string == NULL) {
         fprintf(stderr, "Error: %s is missing expected NVML entry points.\n", lib_name);
@@ -322,15 +345,17 @@ static bool load_nvml(void) {
 }
 
 // One GPU reading. Utilization is the signal the state machine needs;
-// temperature and power are best-effort extras whose _ok flags say whether
-// the value is real (entry point present and the read succeeded) or must
-// be shown as n/a and kept out of the run statistics.
+// temperature, power, and memory are best-effort extras whose _ok flags say
+// whether the value is real (entry point present and the read succeeded) or
+// must be shown as n/a and kept out of the run statistics.
 struct GpuSample {
     nvmlUtilization_t util;
     unsigned int temp_c;
     unsigned int power_mw;
+    nvmlMemory_t mem;
     bool temp_ok;
     bool power_ok;
+    bool mem_ok;
 };
 
 // Read one GPU sample. The utilization NVML return code is passed through;
@@ -345,12 +370,22 @@ static int read_gpu_sample(nvmlDevice_t device, GpuSample *s) {
                   nvml.get_temperature(device, NVML_TEMPERATURE_GPU, &s->temp_c) == NVML_SUCCESS);
     s->power_ok = (nvml.get_power_usage != NULL &&
                    nvml.get_power_usage(device, &s->power_mw) == NVML_SUCCESS);
+    s->mem_ok = (nvml.get_memory_info != NULL &&
+                 nvml.get_memory_info(device, &s->mem) == NVML_SUCCESS);
     return NVML_SUCCESS;
 }
 
-// Render the temperature and power display fields at fixed widths (so the
-// ticker columns stay put), substituting a width-matched "n/a" when the
-// reading is unavailable.
+// NVML reports memory in bytes. Displays use GiB; the run statistics keep
+// MiB, because minmax_update() takes an unsigned int and a byte count on a
+// 16 GiB card does not fit one. Deriving the GiB constant from the other two
+// keeps the whole ladder to a single definition.
+static const unsigned long long BYTES_PER_MIB = 1024 * 1024;
+static const double MIB_PER_GIB = 1024.0;
+static const double BYTES_PER_GIB = BYTES_PER_MIB * MIB_PER_GIB;
+
+// Render the temperature, power, and memory display fields at fixed widths
+// (so the ticker columns stay put), substituting a width-matched "n/a" when
+// the reading is unavailable.
 static void format_temp_field(char *buf, size_t len, const GpuSample *s) {
     if (s->temp_ok) {
         snprintf(buf, len, "%2u C", s->temp_c);
@@ -364,6 +399,16 @@ static void format_power_field(char *buf, size_t len, const GpuSample *s) {
         snprintf(buf, len, "%5.1f W", s->power_mw / 1000.0);
     } else {
         snprintf(buf, len, "    n/a");
+    }
+}
+
+// Device-wide VRAM in use - the compositor and any other process on the
+// card count towards it, not just the job being watched.
+static void format_mem_field(char *buf, size_t len, const GpuSample *s) {
+    if (s->mem_ok) {
+        snprintf(buf, len, "%4.1f GiB", s->mem.used / BYTES_PER_GIB);
+    } else {
+        snprintf(buf, len, "     n/a");
     }
 }
 
@@ -446,6 +491,10 @@ struct RunStats {
     unsigned int power_min_mw;
     unsigned int power_max_mw;
     unsigned long long power_sum_mw;
+    unsigned long mem_samples;     // samples with a valid memory reading
+    unsigned int mem_min_mib;      // MiB, not bytes: 8 GiB overflows unsigned int
+    unsigned int mem_max_mib;
+    unsigned long long mem_sum_mib;
     unsigned long episodes;        // completed busy episodes
     unsigned long work_secs_total; // actual work seconds across completed episodes
 };
@@ -487,6 +536,11 @@ static void stats_update(RunStats *st, const GpuSample *s) {
         minmax_update(st->power_samples, s->power_mw, &st->power_min_mw, &st->power_max_mw, &st->power_sum_mw);
         st->power_samples++;
     }
+    if (s->mem_ok) {
+        unsigned int used_mib = (unsigned int)(s->mem.used / BYTES_PER_MIB);
+        minmax_update(st->mem_samples, used_mib, &st->mem_min_mib, &st->mem_max_mib, &st->mem_sum_mib);
+        st->mem_samples++;
+    }
 }
 
 // Print the end-of-run summary. Power/temperature lines show n/a when no
@@ -516,6 +570,14 @@ static void print_run_summary(const RunStats *st, unsigned int interval_secs, un
     printf(")\n");
     printf("  Utilization:  min %u%% | avg %.1f%% | max %u%%\n",
            st->util_min, (double)st->util_sum / st->util_samples, st->util_max);
+    if (st->mem_samples > 0) {
+        printf("  Memory:       min %.1f GiB | avg %.1f GiB | max %.1f GiB\n",
+               st->mem_min_mib / MIB_PER_GIB,
+               (double)st->mem_sum_mib / st->mem_samples / MIB_PER_GIB,
+               st->mem_max_mib / MIB_PER_GIB);
+    } else {
+        printf("  Memory:       n/a\n");
+    }
     if (st->power_samples > 0) {
         printf("  Power:        min %.1f W | avg %.1f W | max %.1f W\n",
                st->power_min_mw / 1000.0,
@@ -1060,9 +1122,11 @@ int main(int argc, char **argv) {
         }
         char temp_buf[SENSOR_BUF_LEN];
         char power_buf[SENSOR_BUF_LEN];
+        char mem_buf[SENSOR_BUF_LEN];
         format_temp_field(temp_buf, sizeof(temp_buf), &sample);
         format_power_field(power_buf, sizeof(power_buf), &sample);
-        printf("%s: util %u%% | %s | %s\n", gpu_name, sample.util.gpu, temp_buf, power_buf);
+        format_mem_field(mem_buf, sizeof(mem_buf), &sample);
+        printf("%s: util %u%% | %s | %s | %s\n", gpu_name, sample.util.gpu, mem_buf, temp_buf, power_buf);
         nvml.shutdown();
         return 0;
     }
@@ -1071,7 +1135,14 @@ int main(int argc, char **argv) {
     if (config_path[0] != '\0') {
         printf("Config: %s\n", config_path);
     }
-    printf("GPU: %s\n", gpu_name);
+    // Total VRAM is a constant, so it belongs in the banner rather than in
+    // every ticker line; the ticker then carries only the used figure.
+    nvmlMemory_t total_mem;
+    if (nvml.get_memory_info != NULL && nvml.get_memory_info(device, &total_mem) == NVML_SUCCESS) {
+        printf("GPU: %s (%.1f GiB)\n", gpu_name, total_mem.total / BYTES_PER_GIB);
+    } else {
+        printf("GPU: %s\n", gpu_name);
+    }
     printf("Busy: util >= %u%% for %us | Done: util < %u%% for %us | Poll: %us\n",
            cfg.threshold_pct, cfg.busy_secs, cfg.threshold_pct, cfg.idle_secs, cfg.interval_secs);
     printf("Press Ctrl+C to stop.\n");
@@ -1123,11 +1194,13 @@ int main(int argc, char **argv) {
 
         char temp_buf[SENSOR_BUF_LEN];
         char power_buf[SENSOR_BUF_LEN];
+        char mem_buf[SENSOR_BUF_LEN];
         format_temp_field(temp_buf, sizeof(temp_buf), &sample);
         format_power_field(power_buf, sizeof(power_buf), &sample);
+        format_mem_field(mem_buf, sizeof(mem_buf), &sample);
         format_clock(clock_buf, sizeof(clock_buf));
-        snprintf(line_buf, sizeof(line_buf), "[%s] util %3u%% | %s | %s | %s",
-                 sm.busy ? "BUSY" : "IDLE", sample.util.gpu, temp_buf, power_buf, clock_buf);
+        snprintf(line_buf, sizeof(line_buf), "[%s] util %3u%% | %s | %s | %s | %s",
+                 sm.busy ? "BUSY" : "IDLE", sample.util.gpu, mem_buf, temp_buf, power_buf, clock_buf);
         print_ticker_line(line_buf);
 
         sleep_until_stop(cfg.interval_secs * 1000);
