@@ -7,12 +7,15 @@ Single-file C++17 console tool that beeps when GPU work completes: polls NVML ut
 ```bash
 ./build.sh [linux|windows|all]      # default: all -> bin/linux/gpudone, bin/windows/gpudone.exe
 ./clean.sh                          # removes bin/
+./check-help.sh                     # README usage block still matches --help
 ./bin/linux/gpudone --selftest      # deterministic check of the detection state machine
 ./bin/linux/gpudone --once          # one live NVML reading
 ./bin/linux/gpudone --beep          # preview the notification sound
 ```
 
 The Windows .exe is runnable from PowerShell as `bin\windows\gpudone.exe`; when the working copy lives in WSL, reach it over the `\\wsl.localhost\<distro>\...` share path.
+
+CI (`.github/workflows/ci.yml`) runs that same build/selftest/check-help sequence on pushes to `main`, `v*` tags, and pull requests, and uploads `bin/` as a run artifact. It calls the scripts as `bash ./script.sh`, so CI stays green when the exec bit doesn't survive a checkout (see the `core.fileMode` note below).
 
 ## Architecture
 
@@ -33,7 +36,7 @@ Everything is in `src/gpudone.cpp`, top to bottom:
 - Detection tuning insight (from live measurements on the RTX 3070): VRAM stays allocated after work finishes (resident model), so memory is useless as a completion signal; utilization bounces 0-100 mid-job, hence the sustained-quiet-window design. Idle baseline: ~0-11% util, ~26 W (post-job ambient can touch ~26% util). Defaults (30% / 3 s / 10 s) validated on a real 1h07m model-load + inference job: one episode, beep at the true end.
 - The README image `docs/screenshot.svg` is a hand-drawn SVG mock of a console session, not a capture: update it by editing the text nodes (and keep `xml:space="preserve"` on each `<text>`, or the run-summary columns collapse). Change the ticker or summary format and the image needs the same edit.
 - A stray `gpudone.conf` next to the binary changes behavior silently for anyone who missed the banner line — don't leave test configs in `bin/`.
-- `build.sh`/`clean.sh` are `100755` in the index, but Windows tools reaching the working copy over `\\wsl.localhost` can't see the 9p exec bit: a Windows-side commit records `chmod 644`, and a Windows-side *write* clears the bit on disk. This clone sets `core.fileMode false` so git keeps the indexed mode either way; prefer committing from WSL, and after any Windows-side edit check `ls -l build.sh clean.sh`.
+- `build.sh`/`clean.sh`/`check-help.sh` are `100755` in the index, but Windows tools reaching the working copy over `\\wsl.localhost` can't see the 9p exec bit: a Windows-side commit records `chmod 644`, and a Windows-side *write* clears the bit on disk. This clone sets `core.fileMode false` so git keeps the indexed mode either way; prefer committing from WSL, and after any Windows-side edit check `ls -l *.sh`. The same setting means a *new* script is staged `100644` however it looks on disk — add it with `git add x.sh && git update-index --chmod=+x x.sh`.
 
 ## Session memory
 

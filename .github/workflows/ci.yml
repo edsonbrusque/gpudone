@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+# A newer push supersedes a run still in flight on the same ref.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # g++ is preinstalled on the runner; the cross-compiler is not.
+      - name: Install mingw-w64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64
+
+      - name: Report compiler versions
+        run: |
+          g++ --version | head -1
+          x86_64-w64-mingw32-g++ --version | head -1
+
+      # Scripts run through bash so the checked-out exec bit can't decide
+      # whether the build works (see the fileMode note in CLAUDE.md).
+      - name: Build Linux and Windows targets
+        run: bash ./build.sh all
+
+      # --selftest drives the detection state machine with a synthetic trace
+      # and returns before any NVML load, so it needs no GPU on the runner.
+      - name: Detection selftest
+        run: ./bin/linux/gpudone --selftest
+
+      - name: README usage block matches --help
+        run: bash ./check-help.sh
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpudone-binaries
+          path: bin/
+          if-no-files-found: error
