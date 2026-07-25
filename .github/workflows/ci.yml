@@ -21,18 +21,25 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      # g++ is preinstalled on the runner; the cross-compiler is not.
+      # g++ is preinstalled on the runner; the cross-compiler is not. The
+      # win32-threads variant is requested by name rather than through the
+      # g++-mingw-w64-x86-64 metapackage, which installs both variants and
+      # leaves the choice to update-alternatives ordering.
       - name: Install mingw-w64 cross-compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-mingw-w64-x86-64
+          sudo apt-get install -y g++-mingw-w64-x86-64-win32
 
       - name: Report compiler versions
         run: |
           g++ --version | head -1
           x86_64-w64-mingw32-g++ --version | head -1
+          # The source targets win32 threads, where libstdc++ has no <thread>
+          # or <mutex>. A posix-threads runner would happily build a
+          # std::thread that then fails to compile on a developer machine.
+          x86_64-w64-mingw32-g++ --version | head -1 | grep -q win32
 
       # Scripts run through bash so the checked-out exec bit can't decide
       # whether the build works (see the fileMode note in CLAUDE.md).
@@ -48,7 +55,7 @@ jobs:
         run: bash ./check-help.sh
 
       - name: Upload binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gpudone-binaries
           path: bin/

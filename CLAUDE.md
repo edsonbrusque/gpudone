@@ -29,7 +29,7 @@ Everything is in `src/gpudone.cpp`, top to bottom:
 
 ## Gotchas
 
-- The Ubuntu mingw cross-toolchain is the **win32-threads** variant: libstdc++ `<thread>`/`<mutex>` are unavailable. Use the `sleep_ms` shim; don't introduce `std::thread`.
+- The Ubuntu mingw cross-toolchain is the **win32-threads** variant: libstdc++ `<thread>`/`<mutex>` are unavailable. Use the `sleep_ms` shim; don't introduce `std::thread`. CI installs `g++-mingw-w64-x86-64-win32` by name and asserts the variant, so a posix-threads runner can't quietly accept code that won't build here.
 - Windows target links `-static -static-libgcc -static-libstdc++` so the .exe has no MinGW DLL dependencies. Keep it that way.
 - Runtime strings are **plain ASCII** (no degree symbol) — Windows console codepages mangle UTF-8.
 - The ticker uses `\r` + fixed-width padding (`TICKER_WIDTH`), deliberately no ANSI escapes, so it renders correctly even in legacy conhost.
