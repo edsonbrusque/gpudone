@@ -1,6 +1,5 @@
 # TODO
 
-## Release v0.1.0
+## 0.2.0
 
-- Cut 0.1.0: drop `-dev` in `src/gpudone.cpp`, rename CHANGELOG `[Unreleased]` to `## v0.1.0 — <UTC timestamp>`, tag `v0.1.0`, re-bump to `0.2.0-dev`.
-- Attach a prebuilt `gpudone.exe` to the v0.1.0 release, noting in the release body that it is unsigned (SmartScreen will warn).
+- Drop the glibc 2.38 floor on the Linux binary so release assets load on Ubuntu 22.04 / Debian 12 / RHEL 9. `parse_uint()` is the only caller of `strtoul`, which GCC redirects to `__isoc23_strtoul@GLIBC_2.38`; parsing the digits directly (the function already rejects the whitespace and sign prefixes `strtoul` accepts) brings the floor down to 2.34, set by `dlopen`. Verify with `readelf -V bin/linux/gpudone`.
