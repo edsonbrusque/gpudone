@@ -2,6 +2,8 @@
 
 Beeps when your NVIDIA GPU finishes a burst of work — model load, inference, render.
 
+[![CI](https://github.com/edsonbrusque/gpudone/actions/workflows/ci.yml/badge.svg)](https://github.com/edsonbrusque/gpudone/actions/workflows/ci.yml)
+
 Point your long-running GPU job at the machine, start `gpudone`, and walk away: when utilization has been quiet for a sustained window after a busy episode, you get a two-tone beep. The detection is time-debounced, so the 0-100% utilization bounces between kernels during real work (visible in any Afterburner chart) don't cause false "done" alerts.
 
 **NVIDIA GPUs only** — detection runs on NVML, and one GPU is watched at a time (`--gpu-index`). One codebase, runs natively on **Windows**, **Linux**, and **WSL**. Zero dependencies: NVML is loaded at runtime from the NVIDIA driver itself (`nvml.dll` / `libnvidia-ml.so.1`), no CUDA toolkit needed.
