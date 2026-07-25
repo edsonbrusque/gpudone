@@ -5,10 +5,6 @@
 Remaining prep before the repo goes public. The release cut comes last so it
 captures everything above it.
 
-### Docs
-
-- README: add a screenshot or asciinema GIF of the live ticker and the Ctrl+C run summary.
-
 ### Release
 
 - Cut 0.1.0: drop `-dev` in `src/gpudone.cpp`, rename CHANGELOG `[Unreleased]` to `## v0.1.0 — <UTC timestamp>`, tag `v0.1.0`, re-bump to `0.2.0-dev`.

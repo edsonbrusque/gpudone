@@ -6,6 +6,8 @@ Point your long-running GPU job at the machine, start `gpudone`, and walk away: 
 
 **NVIDIA GPUs only** — detection runs on NVML, and one GPU is watched at a time (`--gpu-index`). One codebase, runs natively on **Windows**, **Linux**, and **WSL**. Zero dependencies: NVML is loaded at runtime from the NVIDIA driver itself (`nvml.dll` / `libnvidia-ml.so.1`), no CUDA toolkit needed.
 
+![gpudone watching a 20-minute inference job on an RTX 3070: startup banner, the busy and work-done events, the live ticker, and the run summary printed on Ctrl+C](docs/screenshot.svg)
+
 ## Quick start
 
 ```bash
@@ -64,12 +66,12 @@ State transitions are logged as timestamped lines; "work done" reports how long 
 
 ```
 Run summary
-  Duration:     1h 8m 1s (4072 samples)
-  Utilization:  min 1% | avg 78.3% | max 100%
-  Power:        min 25.0 W | avg 163.9 W | max 219.7 W
-  Energy:       185.4 Wh
-  Temperature:  min 41 C | avg 63.2 C | max 70 C
-  Episodes:     1 completed | busy 1h 7m 19s total
+  Duration:     19m 59s (1183 samples)
+  Utilization:  min 0% | avg 73.4% | max 100%
+  Power:        min 26.4 W | avg 171.4 W | max 220.0 W
+  Energy:       56.3 Wh
+  Temperature:  min 46 C | avg 65.0 C | max 70 C
+  Episodes:     1 completed | busy 19m 17s total
 ```
 
 **How detection works:** IDLE -> BUSY when utilization stays at/above the threshold for `busy-secs` (filters desktop blips); BUSY -> beep -> IDLE only after utilization stays below the threshold for `idle-secs` straight (absorbs the spiky gaps during real work). Model loading and inference merge into one episode; the beep lands when everything is actually finished. If your workload has natural pauses longer than `idle-secs`, raise it.
