@@ -71,7 +71,11 @@ check_linux_abi() {
     # these messages could print, so the pipeline is allowed to fail and the
     # empty result is rejected here - an unknown version must not pass as one
     # below the floor.
-    highest="$(LC_ALL=C readelf -V "$binary" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1 || true)"
+    # At least one digit is required: 'GLIBC_[0-9.]*' also matches a bare
+    # GLIBC_ on a name like GLIBC_ABI_DT_RELR, which then reduces to an empty
+    # version. The odd-name check above rejects those first, so this pattern
+    # states the contract rather than leaning on that ordering to hold.
+    highest="$(LC_ALL=C readelf -V "$binary" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sed 's/GLIBC_//' | sort -V | tail -1 || true)"
     if [ -z "$highest" ]; then
         echo "ERROR: no GLIBC_ version references found in $binary" >&2
         echo "       expected a dynamically linked binary; check readelf is present" >&2

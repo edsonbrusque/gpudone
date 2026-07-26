@@ -68,6 +68,8 @@ interval = 2
 
 The file is searched next to the executable first, then in the user config dir (`~/.config/gpudone.conf` — or `$XDG_CONFIG_HOME/gpudone.conf` if set — on Linux, `%APPDATA%\gpudone.conf` on Windows); CLI flags override file values.
 
+Because `exec` is one of those keys, a config file can run commands, and the first place searched is whatever directory the binary sits in. gpudone prints the armed command in its startup banner, so if you see an `Exec:` line you didn't put there, look at the `Config:` line above it.
+
 While running, a one-line ticker shows state, utilization, VRAM in use, temperature, and power:
 
 ```
@@ -76,7 +78,7 @@ While running, a one-line ticker shows state, utilization, VRAM in use, temperat
 
 When the driver reports it, total VRAM is printed once in the startup banner, so the ticker carries only the used figure. That figure is device-wide — every process on the card counts towards it, not just your job — and it includes the driver's reserved block, so it reads above the `Used` line in `nvidia-smi` by whatever that card and driver reserve (a couple of hundred MiB is typical).
 
-State transitions are logged as timestamped lines; "work done" reports how long the episode lasted and beeps. Ctrl+C stops the monitor and prints a run summary:
+State transitions are logged as timestamped lines; "work done" reports how long the episode lasted and beeps. Ctrl+C stops the monitor and prints a run summary — as does `SIGTERM`, so `timeout`, `kill` and service managers get the summary too:
 
 ```
 Run summary
@@ -88,6 +90,8 @@ Run summary
   Temperature:  min 46 C | avg 65.0 C | max 70 C
   Episodes:     1 completed | busy 19m 17s total
 ```
+
+Every figure except `Energy` is measured directly. Energy is integrated from the samples — each one counted as covering a full poll interval — so anything that costs samples, a run of failed reads or a slow `--exec` command, understates it.
 
 **How detection works:** IDLE -> BUSY when utilization stays at/above the threshold for `busy-secs` (filters desktop blips); BUSY -> beep -> IDLE only after utilization stays below the threshold for `idle-secs` straight (absorbs the spiky gaps during real work). Model loading and inference merge into one episode; the beep lands when everything is actually finished. If your workload has natural pauses longer than `idle-secs`, raise it.
 
@@ -103,15 +107,17 @@ Under WSL the beep is routed to the Windows side via `powershell.exe` interop; o
 
 ```bash
 # push to a phone via ntfy.sh
-gpudone --exec 'curl -s -d "GPU done in $GPUDONE_WORK_HUMAN" ntfy.sh/my-topic'
+gpudone --exec 'curl -s -d "GPU done in $GPUDONE_WORK_HUMAN" https://ntfy.sh/my-topic'
 
 # desktop notification
 gpudone --exec 'notify-send "GPU done" "$GPUDONE_WORK_HUMAN on $GPUDONE_GPU_NAME"'
 ```
 
-The same setting can live in `gpudone.conf` as `exec = notify-send "GPU done"`, with one restriction the command line doesn't have: `#` starts a comment there, so a command containing one has to be passed as a flag.
+The same setting can live in `gpudone.conf` as `exec = notify-send "GPU done"`, with one restriction the command line doesn't have: `#` starts a comment in that file, so an `exec` line containing one is rejected — comment included — and the command has to be passed as a flag instead. Over-long commands are refused the same way, at 511 characters. Both refuse rather than shorten, because a truncated command is a different command.
 
-Polling pauses while the command runs, and its output appears inline between ticker lines. For anything slow, background it — `--exec 'mycmd &'` — since the shell handles that for you. A non-zero exit is reported as a log line and monitoring continues, so a typo'd URL shows up as `Exec failed: exit 127` rather than as silence.
+Polling pauses while the command runs, and its output appears inline between ticker lines. For anything slow, background it — `--exec 'mycmd &'` — since the shell handles that for you. Two consequences of that pause: the samples it costs are missing from the run summary's energy figure, and on Linux a Ctrl+C pressed while the command is running is discarded rather than queued, so the monitor keeps going and you have to press it again.
+
+A non-zero exit is reported as a log line and monitoring continues, so a mistyped command shows up as `Exec failed: exit 127` on Linux — Windows reports its own code for the same mistake — rather than as silence.
 
 **Stopping the Windows build:** Ctrl+C works from a real console — Windows Terminal, PowerShell, or `cmd`. Some embedded terminals, VS Code's integrated terminal among them, deliver Ctrl+C as a POSIX signal to the WSL side instead, and that never reaches the Windows process: the shell returns to a prompt while `gpudone.exe` keeps running and printing. Use `./bin/linux/gpudone` in those terminals, or stop a stray instance with `taskkill.exe /IM gpudone.exe /F`.
 

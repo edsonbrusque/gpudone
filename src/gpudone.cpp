@@ -320,9 +320,10 @@ static bool set_env_var(const char *name, const char *value) {
 // Run cmd through /bin/sh, blocking until it finishes. Returns true when it
 // ran and exited zero; otherwise detail gets a short reason for the log line.
 static bool run_command(const char *cmd, char *detail, size_t len) {
-    // POSIX system() returns a wait status, not an exit code: -1 for a failed
-    // fork or an unavailable shell, otherwise the status the macros decode.
-    // A command the shell cannot find surfaces here as sh's own exit 127.
+    // POSIX system() returns a wait status, not an exit code: -1 when the child
+    // could not be created or its status could not be obtained, otherwise the
+    // status the macros decode. A shell that cannot be executed, and a command
+    // the shell cannot find, both surface as exit 127 rather than as -1.
     int rc = system(cmd);
     if (rc == -1) {
         snprintf(detail, len, "could not run a shell: %s", strerror(errno));
@@ -559,6 +560,10 @@ static Event state_machine_update(StateMachine *sm, unsigned int util_pct, const
                 sm->busy = true;
                 sm->quiet_count = 0;
                 sm->busy_samples = sm->high_count;
+                // Zeroed only after busy_samples has taken its value. The
+                // counter is unread while busy, so this is symmetry with the
+                // quiet_count reset above rather than a correction.
+                sm->high_count = 0;
                 return EVENT_BUSY_START;
             }
         } else {
@@ -583,6 +588,17 @@ static Event state_machine_update(StateMachine *sm, unsigned int util_pct, const
         sm->quiet_count = 0;
     }
     return EVENT_NONE;
+}
+
+// Abandon the run of consecutive samples currently being counted, without
+// leaving or entering an episode. Both counters mean "consecutive samples",
+// and the caller turns them into elapsed time by multiplying by the poll
+// interval - a premise a gap in the readings breaks. Callers use this when a
+// sample could not be taken, so a window can only ever be delayed by an
+// outage, never completed across one.
+static void state_machine_break_streak(StateMachine *sm) {
+    sm->high_count = 0;
+    sm->quiet_count = 0;
 }
 
 // Seconds of actual work in the most recently finished episode.
@@ -992,9 +1008,14 @@ static char *trim(char *s) {
 // into *cfg. Prints a message naming the offending line and returns false
 // on any error - a typo must not silently fall back to defaults.
 static bool parse_config_line(const char *path, int line_no, char *line, Config *cfg) {
+    // Whether a comment was stripped has to be remembered, because the key is
+    // not known yet: for every numeric key the removed text really is a
+    // comment, but for exec it is part of a shell command.
+    bool stripped_comment = false;
     char *hash = strchr(line, '#');
     if (hash != NULL) {
         *hash = '\0';
+        stripped_comment = true;
     }
     char *text = trim(line);
     if (*text == '\0') {
@@ -1009,10 +1030,18 @@ static bool parse_config_line(const char *path, int line_no, char *line, Config 
     const char *key = trim(text);
     const char *value = trim(eq + 1);
     // The exec command is a string, so it is not in SETTINGS[] and needs its
-    // own branch. Note the comment strip above: a '#' anywhere in the value
-    // has already ended the line, so a command containing one has to be given
-    // on the command line instead.
+    // own branch.
     if (strcmp(key, EXEC_SETTING_NAME) == 0) {
+        // A '#' anywhere on the line has already ended it, so what survives is
+        // a shortened command. Running that would defeat the same rule the
+        // length check enforces - a truncated command is a different command -
+        // so it is refused here rather than silently obeyed. Trailing comments
+        // are refused too: nothing can tell one from a '#' inside the command.
+        if (stripped_comment) {
+            fprintf(stderr, "Error: %s line %d: '#' starts a comment, so it cannot appear on an '%s' line; pass the command with --%s instead\n",
+                    path, line_no, key, key);
+            return false;
+        }
         if (!exec_cmd_ok(value)) {
             fprintf(stderr, "Error: %s line %d: invalid value for '%s': expected 1-%zu characters\n",
                     path, line_no, key, EXEC_CMD_BUF_LEN - 1);
@@ -1113,6 +1142,15 @@ static bool apply_config(const char *cli_path, Config *cfg, char *loaded, size_t
             continue;
         }
         size_t used = strlen(loaded);
+        // Checked before the append rather than after: a truncated path would
+        // be probed, come back ENOENT, and count as "no config here" - the one
+        // silent fallback in a loader that is otherwise strict about never
+        // guessing. Reported and skipped rather than fatal, since the user of
+        // a deeply nested home directory never asked for a config file here.
+        if (used + strlen(CONFIG_FILE_NAME) >= len) {
+            fprintf(stderr, "Warning: config search directory too long, skipping: %s\n", loaded);
+            continue;
+        }
         snprintf(loaded + used, len - used, "%s", CONFIG_FILE_NAME);
         ConfigLoadResult result = load_config_file(loaded, cfg);
         if (result == CONFIG_INVALID) {
@@ -1127,7 +1165,7 @@ static bool apply_config(const char *cli_path, Config *cfg, char *loaded, size_t
 }
 
 // ---------------------------------------------------------------------------
-// Self-test - checks the three pieces that are pure logic, so --selftest
+// Self-test - checks the five pieces that are pure logic, so --selftest
 // needs neither a GPU nor a config file. Sits after the CLI section because
 // it exercises parse_uint().
 // ---------------------------------------------------------------------------
@@ -1258,9 +1296,11 @@ static bool selftest_exec_cmd(void) {
     return pass;
 }
 
-// Exact equality would pass - every expected figure below is a power-of-two
-// fraction, so it is exact in a double - but a tolerance keeps the check on
-// the value rather than on the bit pattern a rearranged formula produces.
+// The memory figures below are power-of-two fractions, exact in a double, so
+// exact equality would pass for those; the power figures (26.4, 100.50025,
+// 0.2233338888888889) are not, so a tolerance is required rather than merely
+// defensive. It also keeps every check on the value rather than on the bit
+// pattern a rearranged formula produces.
 static bool near_equal(double a, double b) {
     double diff = a - b;
     return diff < 1e-9 && diff > -1e-9;
@@ -1383,7 +1423,10 @@ static int run_selftest(void) {
 // the SIGINT handler on a separate thread, so the flag crosses threads.
 static std::atomic<bool> g_stop(false);
 
-static void handle_sigint(int sig) {
+// Shared by every signal that means "wind up": the loop exits, the run
+// summary prints, and NVML is shut down. The signal number is unused
+// because all of them are handled the same way.
+static void handle_stop_signal(int sig) {
     (void)sig;
     g_stop = true;
 }
@@ -1561,9 +1604,13 @@ int main(int argc, char **argv) {
     if (args.mode == MODE_ONCE) {
         // Name the loaded config on stderr: the reading on stdout stays a
         // single machine-readable line, but a config silently steering
-        // gpu-index would otherwise be invisible in this mode.
+        // gpu-index would otherwise be invisible in this mode. The same
+        // argument applies with more force to a command it armed.
         if (config_path[0] != '\0') {
             fprintf(stderr, "Config: %s\n", config_path);
+        }
+        if (cfg.exec_cmd[0] != '\0') {
+            fprintf(stderr, "Exec: %s\n", cfg.exec_cmd);
         }
         GpuSample sample;
         rc = read_gpu_sample(device, &sample);
@@ -1583,6 +1630,14 @@ int main(int argc, char **argv) {
     if (config_path[0] != '\0') {
         printf("Config: %s\n", config_path);
     }
+    // Show the command, not just the file that set it. A config file is
+    // discovered without being asked for - the executable's own directory is
+    // searched first - so an exec line in a forgotten or planted one would
+    // otherwise run every episode with nothing on screen naming it. Printed
+    // whole rather than truncated: an elided command defeats the point.
+    if (cfg.exec_cmd[0] != '\0') {
+        printf("Exec: %s\n", cfg.exec_cmd);
+    }
     // Total VRAM is a constant, so it belongs in the banner rather than in
     // every ticker line; the ticker then carries only the used figure. The
     // value rides a throwaway sample so that read_gpu_sample() stays the only
@@ -1599,9 +1654,29 @@ int main(int argc, char **argv) {
     }
     printf("Busy: util >= %u%% for %us | Done: util < %u%% for %us | Poll: %us\n",
            cfg.threshold_pct, cfg.busy_secs, cfg.threshold_pct, cfg.idle_secs, cfg.interval_secs);
+    // A poll interval at or above a debounce window collapses that window to a
+    // single reading, because the first qualifying sample already satisfies
+    // count * interval >= window. The debounce then does no debouncing: one
+    // instantaneous reading cannot tell a gap between kernels from a finished
+    // job, which is the whole thing the sustained window exists to decide.
+    // Warned rather than refused - a deliberately coarse watch is a reasonable
+    // thing to want, and this project reports rather than silently adjusts.
+    if (cfg.interval_secs >= cfg.busy_secs) {
+        printf("Note: poll interval %us is not below busy-secs %us, so work start fires on one sample.\n",
+               cfg.interval_secs, cfg.busy_secs);
+    }
+    if (cfg.interval_secs >= cfg.idle_secs) {
+        printf("Note: poll interval %us is not below idle-secs %us, so work done fires on one sample.\n",
+               cfg.interval_secs, cfg.idle_secs);
+    }
     printf("Press Ctrl+C to stop.\n");
 
-    signal(SIGINT, handle_sigint);
+    signal(SIGINT, handle_stop_signal);
+    // SIGTERM is what kill, timeout and service managers send by default.
+    // Without a handler the process dies outright, discarding the run summary
+    // and skipping nvmlShutdown() - so the ordinary scripted stop is the one
+    // that loses the statistics.
+    signal(SIGTERM, handle_stop_signal);
 
     StateMachine sm = {};
     RunStats stats = {};
@@ -1619,6 +1694,11 @@ int main(int argc, char **argv) {
             // changes, so a sustained failure doesn't scroll one identical
             // line per poll.
             stats.failed_samples++;
+            // The sample that would have continued a sustained window is
+            // missing, so the window is broken: without this, the samples
+            // either side of a ten-minute outage would still count as
+            // consecutive and could fire a "work done" that never held.
+            state_machine_break_streak(&sm);
             if (rc != last_util_rc) {
                 log_event("Utilization read failed: %s", nvml.error_string(rc));
                 last_util_rc = rc;
@@ -1644,7 +1724,14 @@ int main(int argc, char **argv) {
             format_duration(dur_buf, sizeof(dur_buf), work_secs);
             log_event("Work done - busy for %s", dur_buf);
             // Beep first: the audible cue shouldn't wait on the command.
-            notify_beep(false);
+            // Reported like every other failure, and once per episode, so it
+            // needs none of the dedupe the per-poll read errors above do.
+            // Covers the Windows Beep() status and the bare-Linux write; the
+            // WSL path backgrounds its interop shell and so returns success
+            // once the spawn works, whatever powershell.exe then does.
+            if (!notify_beep(false)) {
+                log_event("Beep failed");
+            }
             if (cfg.exec_cmd[0] != '\0') {
                 run_exec_hook(cfg.exec_cmd, work_secs, dur_buf, gpu_name);
             }

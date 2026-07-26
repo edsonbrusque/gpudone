@@ -9,7 +9,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Added
 
 - `--exec CMD` runs a command when a burst of work finishes, so a notification can reach a phone or a chat channel rather than only the room the machine is in. The beep still fires. The command goes to the local shell with `GPUDONE_WORK_SECS`, `GPUDONE_WORK_HUMAN` and `GPUDONE_GPU_NAME` set, and can be kept in `gpudone.conf` as `exec = ...`. A command that exits non-zero is reported as a log line and monitoring carries on.
-- Release downloads now include a `SHA256SUMS` file, so a downloaded binary can be checked against the one CI built (`sha256sum --ignore-missing -c SHA256SUMS`, or `Get-FileHash` on Windows).
+- CI now generates the `SHA256SUMS` file that ships with a release, so a downloaded binary can be checked against the one CI built (`sha256sum --ignore-missing -c SHA256SUMS`, or `Get-FileHash` on Windows). Releases from v0.2.0 on carry the file.
+
+- The startup banner names the command an exec hook will run, so a `gpudone.conf` that runs something says so instead of leaving it implied by a filename.
+- A startup note when the poll interval is not below `busy-secs` or `idle-secs`, the point at which a transition fires on a single reading and the debounce stops debouncing.
+
+### Changed
+
+- `--selftest` also pins the exec-command length rule, so an over-long command is proven to be rejected rather than truncated.
+- An `exec` line in `gpudone.conf` containing `#` is now rejected. `#` starts a comment in that file, so such a line previously ran the command shortened at that point.
+
+### Fixed
+
+- `SIGTERM` now stops the monitor the way Ctrl+C does, printing the run summary. `timeout`, `kill` and service managers send it by default, so the ordinary scripted stop was the one that discarded the statistics.
+- Work is no longer reported as done across a gap in readings. Samples either side of a stretch of failed reads counted as a sustained quiet window, so a driver hiccup mid-episode could end it early.
+- A failed notification beep is reported instead of passing in silence.
+- A config search directory too long to hold the filename is reported and skipped, rather than read as having no config file at all.
 
 ## v0.2.0 — 2026-07-26 10:50 UTC
 
