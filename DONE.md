@@ -1,5 +1,13 @@
 # DONE
 
+## 2026-07-26 11:38 UTC — Release checksums
+
+The Windows binary is unsigned, so SmartScreen warns the first time anyone runs a downloaded copy, and there is no cheap way to remove that warning. Reputation for an unsigned binary attaches to the file hash, so it would reset at every release and never accumulate; moving it to a publisher identity requires a code-signing certificate whose key lives on certified hardware, which a GitHub-hosted runner cannot hold — a token-based certificate would mean signing locally and giving up CI-built releases. Checksums do not silence the warning, but they answer the question behind it: whether the file just downloaded is the one CI built. The build job now writes `SHA256SUMS` and it is attached to the release beside the two binaries.
+
+The sums are generated from flat copies rather than from the binaries in place. A file listing `bin/linux/gpudone` would verify on the runner and fail for every downloader, who has the assets side by side under their bare names — green in CI while being useless to the only people who ever run it. Copying into the layout the file describes is what forecloses that, and the copies are deleted once `sha256sum -c` has passed, so the artifact still holds exactly one binary per target.
+
+The v0.2.0 release was given the same file after the fact, generated from its published assets, which were confirmed byte-identical to the artifact of the tag's CI run. Its Windows section also lost the claim that building from source is one command: true for the Linux binary, but the `.exe` is cross-compiled with mingw-w64 rather than built natively, so the note now names the WSL toolchain package and `./build.sh windows` instead of implying parity.
+
 ## 2026-07-26 10:16 UTC — Power and energy unit ladder
 
 `3.6e6` in the energy line was the last bare unit conversion in the file, while the memory ladder a few lines above derived `BYTES_PER_GIB` from `BYTES_PER_MIB` and `MIB_PER_GIB` precisely so each unit had a single definition. `MW_SECS_PER_WH` is now derived from `MW_PER_W` and `SECS_PER_HOUR` the same way, which is what makes the figure self-documenting — a lone `MW_SECS_PER_WH = 3.6e6` would only have been a magic number with a good name. `MW_PER_W` also replaced the bare `1000.0` at the four other sites open-coding it, in `format_power_field()` and the three watt figures of the summary.

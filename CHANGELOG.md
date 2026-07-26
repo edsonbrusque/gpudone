@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- Release downloads now include a `SHA256SUMS` file, so a downloaded binary can be checked against the one CI built (`sha256sum -c SHA256SUMS`, or `Get-FileHash` on Windows).
+
 ## v0.2.0 — 2026-07-26 10:50 UTC
 
 ### Added

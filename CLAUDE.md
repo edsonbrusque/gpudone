@@ -15,7 +15,7 @@ Single-file C++17 console tool that beeps when GPU work completes: polls NVML ut
 
 The Windows .exe is runnable from PowerShell as `bin\windows\gpudone.exe`; when the working copy lives in WSL, reach it over the `\\wsl.localhost\<distro>\...` share path.
 
-CI (`.github/workflows/ci.yml`) runs that same build/selftest/check-help sequence on pushes to `main`, `v*` tags, and pull requests, and uploads `bin/` as a run artifact. It calls the scripts as `bash ./script.sh`, so CI stays green when the exec bit doesn't survive a checkout (see the `core.fileMode` note below).
+CI (`.github/workflows/ci.yml`) runs that same build/selftest/check-help sequence on pushes to `main`, `v*` tags, and pull requests, then writes `bin/SHA256SUMS` and uploads `bin/` as a run artifact. The sums are listed under the bare filenames the release assets carry rather than their build paths, so that they verify in a downloader's directory; that file is attached to the release along with the two binaries. It calls the scripts as `bash ./script.sh`, so CI stays green when the exec bit doesn't survive a checkout (see the `core.fileMode` note below).
 
 ## Architecture
 
