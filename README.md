@@ -44,6 +44,7 @@ gpudone [options]
   --idle-secs N   sustained quiet seconds before work counts as done (default 10, range 1-3600)
   --interval N    seconds between polls (default 1, range 1-60)
   --gpu-index N   NVML index of the GPU to monitor (default 0, range 0-63)
+  --exec CMD      run CMD when work completes (the beep still fires)
   --config FILE   load settings from FILE (error if missing)
   --once          print one reading and exit
   --beep          play the notification beep and exit
@@ -91,6 +92,26 @@ Run summary
 **How detection works:** IDLE -> BUSY when utilization stays at/above the threshold for `busy-secs` (filters desktop blips); BUSY -> beep -> IDLE only after utilization stays below the threshold for `idle-secs` straight (absorbs the spiky gaps during real work). Model loading and inference merge into one episode; the beep lands when everything is actually finished. If your workload has natural pauses longer than `idle-secs`, raise it.
 
 Under WSL the beep is routed to the Windows side via `powershell.exe` interop; on bare Linux it falls back to the terminal bell.
+
+**Getting notified somewhere other than the room you left:** `--exec CMD` runs a command each time an episode completes, so you can push to your phone, a chat channel, or the desktop. The beep still fires. The command goes to the local shell (`/bin/sh` on Linux, `cmd.exe` on Windows) with three variables set:
+
+| Variable | Example |
+|---|---|
+| `GPUDONE_WORK_SECS` | `4032` |
+| `GPUDONE_WORK_HUMAN` | `1h 7m 12s` |
+| `GPUDONE_GPU_NAME` | `NVIDIA GeForce RTX 3070` |
+
+```bash
+# push to a phone via ntfy.sh
+gpudone --exec 'curl -s -d "GPU done in $GPUDONE_WORK_HUMAN" ntfy.sh/my-topic'
+
+# desktop notification
+gpudone --exec 'notify-send "GPU done" "$GPUDONE_WORK_HUMAN on $GPUDONE_GPU_NAME"'
+```
+
+The same setting can live in `gpudone.conf` as `exec = notify-send "GPU done"`, with one restriction the command line doesn't have: `#` starts a comment there, so a command containing one has to be passed as a flag.
+
+Polling pauses while the command runs, and its output appears inline between ticker lines. For anything slow, background it — `--exec 'mycmd &'` — since the shell handles that for you. A non-zero exit is reported as a log line and monitoring continues, so a typo'd URL shows up as `Exec failed: exit 127` rather than as silence.
 
 **Stopping the Windows build:** Ctrl+C works from a real console — Windows Terminal, PowerShell, or `cmd`. Some embedded terminals, VS Code's integrated terminal among them, deliver Ctrl+C as a POSIX signal to the WSL side instead, and that never reaches the Windows process: the shell returns to a prompt while `gpudone.exe` keeps running and printing. Use `./bin/linux/gpudone` in those terminals, or stop a stray instance with `taskkill.exe /IM gpudone.exe /F`.
 

@@ -28,6 +28,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -41,15 +42,23 @@ static const char *VERSION = "0.3.0-dev";
 // Configuration
 // ---------------------------------------------------------------------------
 
+// Longest --exec command line. Declared here rather than with the other
+// buffer sizes below because Config stores the command inline: a config
+// file value lives in load_config_file()'s stack buffer, so a pointer to
+// it would dangle. An over-long value is rejected rather than truncated -
+// a shell command cut short runs something the user did not write.
+static const size_t EXEC_CMD_BUF_LEN = 512;
+
 struct Config {
-    unsigned int threshold_pct; // busy when utilization >= this
-    unsigned int busy_secs;     // sustained high time before an episode starts
-    unsigned int idle_secs;     // sustained quiet time before work is considered done
-    unsigned int interval_secs; // seconds between NVML polls
-    unsigned int gpu_index;     // which NVML device to monitor
+    unsigned int threshold_pct;        // busy when utilization >= this
+    unsigned int busy_secs;            // sustained high time before an episode starts
+    unsigned int idle_secs;            // sustained quiet time before work is considered done
+    unsigned int interval_secs;        // seconds between NVML polls
+    unsigned int gpu_index;            // which NVML device to monitor
+    char exec_cmd[EXEC_CMD_BUF_LEN];   // command run when an episode completes ("" = none)
 };
 
-static const Config DEFAULT_CONFIG = {30, 3, 10, 1, 0};
+static const Config DEFAULT_CONFIG = {30, 3, 10, 1, 0, ""};
 
 // The tunable settings as data: long CLI flag name (which is also the
 // config file key), usage description, valid range, and which Config
@@ -75,6 +84,14 @@ static const SettingDesc SETTINGS[] = {
 };
 
 static const size_t NUM_SETTINGS = sizeof(SETTINGS) / sizeof(SETTINGS[0]);
+
+// The exec hook is the one setting outside SETTINGS[], whose entries are
+// typed `unsigned int Config::*` and cannot hold a string. Both parsers and
+// the help text special-case it; the name lives here so those three sites
+// cannot drift the way the table prevents for everything else. A second
+// string or bool setting is the point at which the table should grow a type
+// tag instead and the special cases should go away.
+static const char *EXEC_SETTING_NAME = "exec";
 
 // Config file name searched for next to the executable and in the user
 // config dir (see apply_config()).
@@ -107,6 +124,12 @@ static const size_t LINE_BUF_LEN = 128;
 // durations ("999h 59m 59s"), each declared at more than one site.
 static const size_t SENSOR_BUF_LEN = 16;
 static const size_t DURATION_BUF_LEN = 32;
+
+// The GPU name NVML reports, and the "NAME=value" string set_env_var()
+// builds. The longest entry the exec hook sets is GPUDONE_GPU_NAME plus that
+// name, so the second size is derived from the first rather than guessed.
+static const size_t GPU_NAME_BUF_LEN = 96;
+static const size_t ENV_ENTRY_BUF_LEN = GPU_NAME_BUF_LEN + 32;
 
 // The sensor fields joined into the one run both display paths print: three
 // full field buffers plus the separators between them, rounded up.
@@ -177,6 +200,36 @@ static bool notify_beep(bool blocking) {
     bool ok = Beep(BEEP_TONE1_HZ, BEEP_TONE_MS) != 0;
     ok = Beep(BEEP_TONE2_HZ, BEEP_TONE_MS) != 0 && ok;
     return ok;
+}
+
+// Export one variable to the commands the exec hook runs. _putenv updates
+// the CRT's environment table, which is the copy msvcrt's system() hands to
+// the child; SetEnvironmentVariableA would update the Win32 block instead.
+// The CRT copies the string, so the caller's buffer need not outlive this.
+static bool set_env_var(const char *name, const char *value) {
+    char entry[ENV_ENTRY_BUF_LEN];
+    int n = snprintf(entry, sizeof(entry), "%s=%s", name, value);
+    if (n < 0 || (size_t)n >= sizeof(entry)) {
+        return false;
+    }
+    return _putenv(entry) == 0;
+}
+
+// Run cmd through cmd.exe, blocking until it finishes. Returns true when it
+// ran and exited zero; otherwise detail gets a short reason for the log line.
+static bool run_command(const char *cmd, char *detail, size_t len) {
+    // Windows system() returns the command's exit code directly, except for
+    // -1, which means the interpreter could not be started at all.
+    int rc = system(cmd);
+    if (rc == -1) {
+        snprintf(detail, len, "could not start a command interpreter: %s", strerror(errno));
+        return false;
+    }
+    if (rc != 0) {
+        snprintf(detail, len, "exit %d", rc);
+        return false;
+    }
+    return true;
 }
 
 #else
@@ -256,6 +309,39 @@ static bool notify_beep(bool blocking) {
         ok = fflush(stdout) == 0 && ok;
         return ok;
     }
+}
+
+// Export one variable to the commands the exec hook runs. setenv() copies
+// both strings, so the caller's buffers need not outlive this.
+static bool set_env_var(const char *name, const char *value) {
+    return setenv(name, value, 1) == 0;
+}
+
+// Run cmd through /bin/sh, blocking until it finishes. Returns true when it
+// ran and exited zero; otherwise detail gets a short reason for the log line.
+static bool run_command(const char *cmd, char *detail, size_t len) {
+    // POSIX system() returns a wait status, not an exit code: -1 for a failed
+    // fork or an unavailable shell, otherwise the status the macros decode.
+    // A command the shell cannot find surfaces here as sh's own exit 127.
+    int rc = system(cmd);
+    if (rc == -1) {
+        snprintf(detail, len, "could not run a shell: %s", strerror(errno));
+        return false;
+    }
+    if (WIFSIGNALED(rc)) {
+        snprintf(detail, len, "killed by signal %d", WTERMSIG(rc));
+        return false;
+    }
+    if (!WIFEXITED(rc)) {
+        snprintf(detail, len, "did not exit normally (status %d)", rc);
+        return false;
+    }
+    int code = WEXITSTATUS(rc);
+    if (code != 0) {
+        snprintf(detail, len, "exit %d", code);
+        return false;
+    }
+    return true;
 }
 
 #endif
@@ -701,6 +787,9 @@ static void print_usage(FILE *out, const char *prog) {
         fprintf(out, "  %-15s %s (default %u, range %u-%u)\n",
                 flag, desc->help, DEFAULT_CONFIG.*(desc->field), desc->min, desc->max);
     }
+    char exec_flag[32];
+    snprintf(exec_flag, sizeof(exec_flag), "--%s CMD", EXEC_SETTING_NAME);
+    fprintf(out, "  %-15s run CMD when work completes (the beep still fires)\n", exec_flag);
     fprintf(out,
             "  --config FILE   load settings from FILE (error if missing)\n"
             "  --once          print one reading and exit\n"
@@ -750,6 +839,14 @@ static bool parse_uint(const char *text, unsigned int min, unsigned int max, uns
     return true;
 }
 
+// Whether a value is usable as the exec command. Shared by the CLI and the
+// config file so both enforce one rule, and pure so --selftest can pin the
+// boundary: a command silently truncated to fit Config::exec_cmd would run
+// something other than what was written.
+static bool exec_cmd_ok(const char *value) {
+    return value[0] != '\0' && strlen(value) < EXEC_CMD_BUF_LEN;
+}
+
 // Look up a SETTINGS entry by name ("threshold"), or NULL if unknown.
 static const SettingDesc *find_setting(const char *name) {
     for (size_t i = 0; i < NUM_SETTINGS; i++) {
@@ -774,6 +871,7 @@ enum RunMode {
 struct CliArgs {
     RunMode mode;
     const char *config_path;           // --config value, or NULL for the default lookup
+    const char *exec_cmd;              // --exec value, or NULL if not given
     unsigned int values[NUM_SETTINGS]; // flag values; valid where set[] is true
     bool set[NUM_SETTINGS];            // both arrays indexed like SETTINGS
 };
@@ -794,6 +892,7 @@ static bool set_mode(CliArgs *args, const char **seen_flag, RunMode mode, const 
 static bool parse_cli(int argc, char **argv, CliArgs *args) {
     args->mode = MODE_MONITOR;
     args->config_path = NULL;
+    args->exec_cmd = NULL;
     memset(args->values, 0, sizeof(args->values));
     memset(args->set, 0, sizeof(args->set));
     bool want_help = false;
@@ -817,6 +916,19 @@ static bool parse_cli(int argc, char **argv, CliArgs *args) {
             if (!set_mode(args, &mode_flag, MODE_ONCE, argv[i])) {
                 return false;
             }
+        } else if (strncmp(argv[i], "--", 2) == 0 && strcmp(argv[i] + 2, EXEC_SETTING_NAME) == 0) {
+            const char *flag = argv[i];
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: %s needs a value\n", flag);
+                return false;
+            }
+            i += 1;
+            if (!exec_cmd_ok(argv[i])) {
+                fprintf(stderr, "Error: invalid value for %s: expected 1-%zu characters\n",
+                        flag, EXEC_CMD_BUF_LEN - 1);
+                return false;
+            }
+            args->exec_cmd = argv[i];
         } else if (strcmp(argv[i], "--config") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: --config needs a value\n");
@@ -896,6 +1008,19 @@ static bool parse_config_line(const char *path, int line_no, char *line, Config 
     *eq = '\0';
     const char *key = trim(text);
     const char *value = trim(eq + 1);
+    // The exec command is a string, so it is not in SETTINGS[] and needs its
+    // own branch. Note the comment strip above: a '#' anywhere in the value
+    // has already ended the line, so a command containing one has to be given
+    // on the command line instead.
+    if (strcmp(key, EXEC_SETTING_NAME) == 0) {
+        if (!exec_cmd_ok(value)) {
+            fprintf(stderr, "Error: %s line %d: invalid value for '%s': expected 1-%zu characters\n",
+                    path, line_no, key, EXEC_CMD_BUF_LEN - 1);
+            return false;
+        }
+        snprintf(cfg->exec_cmd, sizeof(cfg->exec_cmd), "%s", value);
+        return true;
+    }
     const SettingDesc *desc = find_setting(key);
     if (desc == NULL) {
         fprintf(stderr, "Error: %s line %d: unknown key '%s'\n", path, line_no, key);
@@ -1011,7 +1136,7 @@ static bool apply_config(const char *cli_path, Config *cfg, char *loaded, size_t
 // blip, model load + spiky inference, then quiet) and check that exactly one
 // busy episode is detected at the expected samples.
 static bool selftest_detection(void) {
-    const Config cfg = {50, 3, 5, 1, 0};
+    const Config cfg = {50, 3, 5, 1, 0, ""};
     const unsigned int trace[] = {
         0, 0, 5, 0,                          // idle desktop noise
         100, 100, 0,                         // 2-sample blip: below busy_secs, must NOT trigger
@@ -1104,6 +1229,33 @@ static bool selftest_parse_uint(void) {
     printf("selftest: parse_uint %zu/%zu cases -> %s\n",
            num_cases - failures, num_cases, failures == 0 ? "PASS" : "FAIL");
     return failures == 0;
+}
+
+// exec_cmd_ok() is all that stands between an over-long --exec value and a
+// shell command truncated to fit Config::exec_cmd - which would run something
+// other than what was typed - so its boundary is pinned rather than left to
+// whoever next writes a very long command. No case table like ParseCase: the
+// two interesting inputs are buffer-length strings no literal could hold, and
+// four checks read better composed than tabulated.
+static bool selftest_exec_cmd(void) {
+    char longest[EXEC_CMD_BUF_LEN]; // EXEC_CMD_BUF_LEN - 1 characters: fits with its terminator
+    memset(longest, 'x', sizeof(longest) - 1);
+    longest[sizeof(longest) - 1] = '\0';
+    char too_long[EXEC_CMD_BUF_LEN + 1]; // one character more: must be rejected, not shortened
+    memset(too_long, 'x', sizeof(too_long) - 1);
+    too_long[sizeof(too_long) - 1] = '\0';
+
+    bool empty_ok = exec_cmd_ok("");
+    bool ordinary_ok = exec_cmd_ok("notify-send done");
+    bool longest_ok = exec_cmd_ok(longest);
+    bool too_long_ok = exec_cmd_ok(too_long);
+
+    bool pass = (!empty_ok && ordinary_ok && longest_ok && !too_long_ok);
+    // Every result is printed, not just the verdict, so a failure names itself.
+    printf("selftest: exec_cmd empty=%d ordinary=%d longest(%zu)=%d too_long(%zu)=%d -> %s\n",
+           (int)empty_ok, (int)ordinary_ok, strlen(longest), (int)longest_ok,
+           strlen(too_long), (int)too_long_ok, pass ? "PASS" : "FAIL");
+    return pass;
 }
 
 // Exact equality would pass - every expected figure below is a power-of-two
@@ -1214,12 +1366,13 @@ static bool selftest_power_stats(void) {
 }
 
 static int run_selftest(void) {
-    // All four run before the verdict, so one failure doesn't hide another.
+    // All five run before the verdict, so one failure doesn't hide another.
     bool detection_ok = selftest_detection();
     bool parse_ok = selftest_parse_uint();
+    bool exec_ok = selftest_exec_cmd();
     bool mem_ok = selftest_mem_stats();
     bool power_ok = selftest_power_stats();
-    return (detection_ok && parse_ok && mem_ok && power_ok) ? 0 : 1;
+    return (detection_ok && parse_ok && exec_ok && mem_ok && power_ok) ? 0 : 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1289,6 +1442,32 @@ static void log_event(const char *fmt, ...) {
     print_event_line(line_buf);
 }
 
+// Run the configured command for a completed episode. The episode's facts are
+// exported as environment variables rather than substituted into the string:
+// the command already goes to a shell, so "$GPUDONE_WORK_HUMAN" expands there
+// with no quoting for this code to get wrong.
+//
+// Blocking, so polls pause for as long as the command takes - a user who wants
+// fire-and-forget appends '&', which the shell handles. A failure is reported
+// and the run continues: the monitor must not stop because a notification did.
+static void run_exec_hook(const char *exec_cmd, unsigned long work_secs, const char *work_human, const char *gpu_name) {
+    char secs_text[DURATION_BUF_LEN];
+    snprintf(secs_text, sizeof(secs_text), "%lu", work_secs);
+    // All three are attempted before the verdict, so one failure doesn't hide
+    // the others, and the command runs either way - it may use none of them.
+    bool env_ok = set_env_var("GPUDONE_WORK_SECS", secs_text);
+    env_ok = set_env_var("GPUDONE_WORK_HUMAN", work_human) && env_ok;
+    env_ok = set_env_var("GPUDONE_GPU_NAME", gpu_name) && env_ok;
+    if (!env_ok) {
+        log_event("Exec: could not export the GPUDONE_* variables");
+    }
+
+    char detail[LINE_BUF_LEN];
+    if (!run_command(exec_cmd, detail, sizeof(detail))) {
+        log_event("Exec failed: %s", detail);
+    }
+}
+
 int main(int argc, char **argv) {
     CliArgs args;
     if (!parse_cli(argc, argv, &args)) {
@@ -1311,6 +1490,10 @@ int main(int argc, char **argv) {
         const char *mode_name = (args.mode == MODE_BEEP) ? "--beep" : "--selftest";
         if (args.config_path != NULL) {
             fprintf(stderr, "Error: --config has no effect with %s\n", mode_name);
+            return 1;
+        }
+        if (args.exec_cmd != NULL) {
+            fprintf(stderr, "Error: --%s has no effect with %s\n", EXEC_SETTING_NAME, mode_name);
             return 1;
         }
         for (size_t i = 0; i < NUM_SETTINGS; i++) {
@@ -1344,6 +1527,11 @@ int main(int argc, char **argv) {
             cfg.*(SETTINGS[i].field) = args.values[i];
         }
     }
+    if (args.exec_cmd != NULL) {
+        // Already length-checked by parse_cli(); the flag wins over the file
+        // like every other setting.
+        snprintf(cfg.exec_cmd, sizeof(cfg.exec_cmd), "%s", args.exec_cmd);
+    }
 
     if (!load_nvml()) {
         return 1;
@@ -1365,7 +1553,7 @@ int main(int argc, char **argv) {
 
     // Display-only best-effort read: restore the fallback on failure in
     // case the driver scribbled on the buffer before erroring out.
-    char gpu_name[96] = "Unknown GPU";
+    char gpu_name[GPU_NAME_BUF_LEN] = "Unknown GPU";
     if (nvml.get_name(device, gpu_name, sizeof(gpu_name)) != NVML_SUCCESS) {
         snprintf(gpu_name, sizeof(gpu_name), "Unknown GPU");
     }
@@ -1455,7 +1643,11 @@ int main(int argc, char **argv) {
             char dur_buf[DURATION_BUF_LEN];
             format_duration(dur_buf, sizeof(dur_buf), work_secs);
             log_event("Work done - busy for %s", dur_buf);
+            // Beep first: the audible cue shouldn't wait on the command.
             notify_beep(false);
+            if (cfg.exec_cmd[0] != '\0') {
+                run_exec_hook(cfg.exec_cmd, work_secs, dur_buf, gpu_name);
+            }
         }
 
         char sensors[SENSOR_LINE_BUF_LEN];

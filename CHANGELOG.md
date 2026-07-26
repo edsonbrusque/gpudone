@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `--exec CMD` runs a command when a burst of work finishes, so a notification can reach a phone or a chat channel rather than only the room the machine is in. The beep still fires. The command goes to the local shell with `GPUDONE_WORK_SECS`, `GPUDONE_WORK_HUMAN` and `GPUDONE_GPU_NAME` set, and can be kept in `gpudone.conf` as `exec = ...`. A command that exits non-zero is reported as a log line and monitoring carries on.
 - Release downloads now include a `SHA256SUMS` file, so a downloaded binary can be checked against the one CI built (`sha256sum --ignore-missing -c SHA256SUMS`, or `Get-FileHash` on Windows).
 
 ## v0.2.0 — 2026-07-26 10:50 UTC
