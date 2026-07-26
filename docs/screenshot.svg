@@ -24,7 +24,7 @@
 
     <text x="22" y="64" xml:space="preserve">PS C:\gpudone\bin\windows&gt; <tspan fill="#f9f1a5">.\gpudone.exe</tspan></text>
 
-    <text x="22" y="85" xml:space="preserve">gpudone 0.2.0</text>
+    <text x="22" y="85" xml:space="preserve">gpudone 0.3.0</text>
     <text x="22" y="106" xml:space="preserve">GPU: NVIDIA GeForce RTX 3070 (8.0 GiB)</text>
     <text x="22" y="127" xml:space="preserve">Busy: util &gt;= 30% for 3s | Done: util &lt; 30% for 10s | Poll: 1s</text>
     <text x="22" y="148" xml:space="preserve">Press Ctrl+C to stop.</text>
