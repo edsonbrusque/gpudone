@@ -113,6 +113,8 @@ gpudone --exec 'curl -s -d "GPU done in $GPUDONE_WORK_HUMAN" https://ntfy.sh/my-
 gpudone --exec 'notify-send "GPU done" "$GPUDONE_WORK_HUMAN on $GPUDONE_GPU_NAME"'
 ```
 
+Check it before you rely on it: adding `--once` takes a single reading and runs the command immediately, so you find out whether your webhook works now rather than an hour from now. The duration variables read zero, because no work happened.
+
 The same setting can live in `gpudone.conf` as `exec = notify-send "GPU done"`, with one restriction the command line doesn't have: `#` starts a comment in that file, so an `exec` line containing one is rejected — comment included — and the command has to be passed as a flag instead. Over-long commands are refused the same way, at 511 characters. Both refuse rather than shorten, because a truncated command is a different command.
 
 Polling pauses while the command runs, and its output appears inline between ticker lines. For anything slow, background it — `--exec 'mycmd &'` — since the shell handles that for you. Two consequences of that pause: the samples it costs are missing from the run summary's energy figure, and on Linux a Ctrl+C pressed while the command is running is discarded rather than queued, so the monitor keeps going and you have to press it again.

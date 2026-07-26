@@ -67,20 +67,25 @@ static const Config DEFAULT_CONFIG = {30, 3, 10, 1, 0, ""};
 // `unsigned int Config::*field` is a pointer-to-member: it stores *which*
 // field to touch, and `cfg.*field` then reads or writes that field on a
 // concrete Config.
+// `monitor_only` marks a setting that only means something across a series of
+// samples, so it is inert in the single-reading modes and rejected there
+// rather than silently ignored. Device selection is not monitor-only: it says
+// which GPU to look at, which every mode that looks at one needs.
 struct SettingDesc {
     const char *name;
     const char *help;
     unsigned int min;
     unsigned int max;
     unsigned int Config::*field;
+    bool monitor_only;
 };
 
 static const SettingDesc SETTINGS[] = {
-    {"threshold", "busy when GPU utilization >= N%", 1, 100, &Config::threshold_pct},
-    {"busy-secs", "sustained high seconds before an episode starts", 1, 3600, &Config::busy_secs},
-    {"idle-secs", "sustained quiet seconds before work counts as done", 1, 3600, &Config::idle_secs},
-    {"interval", "seconds between polls", 1, 60, &Config::interval_secs},
-    {"gpu-index", "NVML index of the GPU to monitor", 0, 63, &Config::gpu_index},
+    {"threshold", "busy when GPU utilization >= N%", 1, 100, &Config::threshold_pct, true},
+    {"busy-secs", "sustained high seconds before an episode starts", 1, 3600, &Config::busy_secs, true},
+    {"idle-secs", "sustained quiet seconds before work counts as done", 1, 3600, &Config::idle_secs, true},
+    {"interval", "seconds between polls", 1, 60, &Config::interval_secs, true},
+    {"gpu-index", "NVML index of the GPU to monitor", 0, 63, &Config::gpu_index, false},
 };
 
 static const size_t NUM_SETTINGS = sizeof(SETTINGS) / sizeof(SETTINGS[0]);
@@ -1527,8 +1532,12 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    // Settings and --config only affect the monitoring modes; accepting
-    // them for --beep/--selftest would silently test something else.
+    // A flag that cannot act in the chosen mode is an error, not something to
+    // accept and drop: silently ignoring it is how someone concludes a feature
+    // is broken. The two modes below reject different sets, so they are stated
+    // as two rules rather than one parameterised over both.
+    //
+    // --beep and --selftest touch nothing configurable.
     if (args.mode == MODE_BEEP || args.mode == MODE_SELFTEST) {
         const char *mode_name = (args.mode == MODE_BEEP) ? "--beep" : "--selftest";
         if (args.config_path != NULL) {
@@ -1542,6 +1551,18 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < NUM_SETTINGS; i++) {
             if (args.set[i]) {
                 fprintf(stderr, "Error: --%s has no effect with %s\n", SETTINGS[i].name, mode_name);
+                return 1;
+            }
+        }
+    }
+
+    // --once does read a GPU and can run the hook, so it takes --gpu-index,
+    // --config and --exec; only the settings needing a series of samples are
+    // inert there.
+    if (args.mode == MODE_ONCE) {
+        for (size_t i = 0; i < NUM_SETTINGS; i++) {
+            if (args.set[i] && SETTINGS[i].monitor_only) {
+                fprintf(stderr, "Error: --%s has no effect with --once\n", SETTINGS[i].name);
                 return 1;
             }
         }
@@ -1622,6 +1643,22 @@ int main(int argc, char **argv) {
         char sensors[SENSOR_LINE_BUF_LEN];
         format_sensor_fields(sensors, sizeof(sensors), &sample);
         printf("%s: util %u%% | %s\n", gpu_name, sample.util.gpu, sensors);
+        // Run the hook once, after the reading, so --once is how a command
+        // gets tested before a long job is left to run unattended. No episode
+        // has happened, so the duration is a real zero rather than an invented
+        // figure - what is being checked is that the command runs at all and
+        // sees its variables. Printing the reading first keeps it the first
+        // line on stdout however much the command then writes.
+        if (cfg.exec_cmd[0] != '\0') {
+            // Flushed first, or the ordering above is a lie whenever stdout is
+            // not a terminal: the reading would sit in a block buffer while
+            // the child writes straight to the descriptor, and a caller doing
+            // `gpudone --once | head -1` would read the command's output.
+            fflush(stdout);
+            char dur_buf[DURATION_BUF_LEN];
+            format_duration(dur_buf, sizeof(dur_buf), 0);
+            run_exec_hook(cfg.exec_cmd, 0, dur_buf, gpu_name);
+        }
         nvml.shutdown();
         return 0;
     }
