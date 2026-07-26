@@ -390,6 +390,16 @@ static const unsigned long long BYTES_PER_MIB = 1024 * 1024;
 static const double MIB_PER_GIB = 1024.0;
 static const double BYTES_PER_GIB = BYTES_PER_MIB * MIB_PER_GIB;
 
+// Integral, so format_duration() can take its remainders from these too.
+static const unsigned long SECS_PER_MINUTE = 60;
+static const unsigned long SECS_PER_HOUR = 3600;
+
+// NVML reports power in milliwatts. Displays use watts and the summary's
+// energy figure uses watt-hours, so that conversion is derived from the two
+// it is made of rather than written out as 3.6e6.
+static const double MW_PER_W = 1000.0;
+static const double MW_SECS_PER_WH = MW_PER_W * SECS_PER_HOUR;
+
 // Render the temperature, power, and memory display fields at fixed widths
 // (so the ticker columns stay put), substituting a width-matched "n/a" when
 // the reading is unavailable.
@@ -403,7 +413,7 @@ static void format_temp_field(char *buf, size_t len, const GpuSample *s) {
 
 static void format_power_field(char *buf, size_t len, const GpuSample *s) {
     if (s->power_ok) {
-        snprintf(buf, len, "%6.1f W", s->power_mw / 1000.0);
+        snprintf(buf, len, "%6.1f W", s->power_mw / MW_PER_W);
     } else {
         snprintf(buf, len, "     n/a");
     }
@@ -523,9 +533,9 @@ struct RunStats {
 
 // Format a duration as "1h 23m 45s", omitting leading zero units.
 static void format_duration(char *buf, size_t len, unsigned long secs) {
-    unsigned long h = secs / 3600;
-    unsigned long m = (secs % 3600) / 60;
-    unsigned long s = secs % 60;
+    unsigned long h = secs / SECS_PER_HOUR;
+    unsigned long m = (secs % SECS_PER_HOUR) / SECS_PER_MINUTE;
+    unsigned long s = secs % SECS_PER_MINUTE;
     if (h > 0) {
         snprintf(buf, len, "%luh %lum %lus", h, m, s);
     } else if (m > 0) {
@@ -583,6 +593,27 @@ static MemSummary mem_summary_gib(const RunStats *st) {
     return m;
 }
 
+// The same split for the power block, whose four figures carry three unit
+// conversions between them. Requires at least one power sample.
+struct PowerSummary {
+    double min_w;
+    double avg_w;
+    double max_w;
+    double energy_wh;
+};
+
+static PowerSummary power_summary(const RunStats *st, unsigned int interval_secs) {
+    PowerSummary p;
+    p.min_w = st->power_min_mw / MW_PER_W;
+    p.avg_w = (double)st->power_sum_mw / st->power_samples / MW_PER_W;
+    p.max_w = st->power_max_mw / MW_PER_W;
+    // Rectangle-rule integral: every sample contributes its power for one
+    // poll interval, so the total is power_sum x interval. Derived here
+    // rather than accumulated, which is why it cannot drift from avg_w.
+    p.energy_wh = (double)st->power_sum_mw * interval_secs / MW_SECS_PER_WH;
+    return p;
+}
+
 // Print the end-of-run summary. Memory/power/temperature lines show n/a when
 // no valid reading was collected during the whole run. in_progress_work_secs
 // is the unfinished episode's work time at exit (0 = none in progress).
@@ -618,13 +649,10 @@ static void print_run_summary(const RunStats *st, unsigned int interval_secs, un
         printf("  Memory:       n/a\n");
     }
     if (st->power_samples > 0) {
+        PowerSummary power = power_summary(st, interval_secs);
         printf("  Power:        min %.1f W | avg %.1f W | max %.1f W\n",
-               st->power_min_mw / 1000.0,
-               st->power_sum_mw / 1000.0 / st->power_samples,
-               st->power_max_mw / 1000.0);
-        // Rectangle-rule integral: every sample contributes its power for
-        // one poll interval, so the total is power_sum x interval.
-        printf("  Energy:       %.1f Wh\n", (double)st->power_sum_mw * interval_secs / 3.6e6);
+               power.min_w, power.avg_w, power.max_w);
+        printf("  Energy:       %.1f Wh\n", power.energy_wh);
     } else {
         printf("  Power:        n/a\n");
         printf("  Energy:       n/a\n");
@@ -1139,12 +1167,59 @@ static bool selftest_mem_stats(void) {
     return pass;
 }
 
+// Check the milliwatt -> watt -> watt-hour ladder: the min/avg/max
+// conversions and the energy integral, which is the one figure that also
+// depends on the poll interval. An unavailable reading must leave every
+// figure alone.
+static bool selftest_power_stats(void) {
+    static const unsigned int POWER_MW[] = {
+        26400u,  // idle draw, and the smallest: deliberately not zero, so a
+                 //   wrong constant in the minimum cannot convert to 0 either way
+        214300u, // under load
+        100000u, // 100 W exactly
+        61301u,  // leaves the milliwatt total indivisible by the sample count
+    };
+    // Not 1: an energy figure that ignored the interval would still match.
+    const unsigned int interval_secs = 2;
+    const unsigned long expect_samples = 4;
+    const unsigned long long expect_sum_mw = 402001;
+    const double expect_min_w = 26.4;
+    const double expect_avg_w = 100.50025;      // 402001 mW / 4 samples / 1000
+    const double expect_max_w = 214.3;
+    const double expect_energy_wh = 0.2233338888888889; // 402001 mW x 2 s / 3.6e6
+
+    RunStats st = {};
+    for (size_t i = 0; i < sizeof(POWER_MW) / sizeof(POWER_MW[0]); i++) {
+        GpuSample s = {};
+        s.power_mw = POWER_MW[i];
+        s.power_ok = true;
+        stats_update(&st, &s);
+    }
+    GpuSample unavailable = {};
+    unavailable.power_mw = 999000u; // 999 W, but power_ok stays false
+    stats_update(&st, &unavailable);
+
+    PowerSummary power = power_summary(&st, interval_secs);
+
+    bool pass = (st.power_samples == expect_samples &&
+                 st.power_sum_mw == expect_sum_mw &&
+                 near_equal(power.min_w, expect_min_w) &&
+                 near_equal(power.avg_w, expect_avg_w) &&
+                 near_equal(power.max_w, expect_max_w) &&
+                 near_equal(power.energy_wh, expect_energy_wh));
+    printf("selftest: power samples=%lu sum=%llu mW | %.3f / %.5f / %.3f W | %.7f Wh -> %s\n",
+           st.power_samples, st.power_sum_mw,
+           power.min_w, power.avg_w, power.max_w, power.energy_wh, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 static int run_selftest(void) {
-    // All three run before the verdict, so one failure doesn't hide another.
+    // All four run before the verdict, so one failure doesn't hide another.
     bool detection_ok = selftest_detection();
     bool parse_ok = selftest_parse_uint();
     bool mem_ok = selftest_mem_stats();
-    return (detection_ok && parse_ok && mem_ok) ? 0 : 1;
+    bool power_ok = selftest_power_stats();
+    return (detection_ok && parse_ok && mem_ok && power_ok) ? 0 : 1;
 }
 
 // ---------------------------------------------------------------------------
