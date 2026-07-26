@@ -36,7 +36,7 @@
 // Display name for the banner and --version; argv[0] is used where the
 // point is to echo back how the user actually invoked the tool.
 static const char *PROGRAM_NAME = "gpudone";
-static const char *VERSION = "0.3.0";
+static const char *VERSION = "0.4.0-dev";
 
 // ---------------------------------------------------------------------------
 // Configuration
