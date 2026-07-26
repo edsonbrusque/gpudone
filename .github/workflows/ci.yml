@@ -58,19 +58,17 @@ jobs:
       - name: README usage block matches --help
         run: bash ./check-help.sh
 
-      # Sums are listed under the bare filenames the release assets carry, not
-      # under their build paths, so that `sha256sum -c SHA256SUMS` works in a
-      # directory holding the two downloads. Generating them from flat copies
-      # is what guarantees that: a sum file written from bin/linux/gpudone
-      # would verify here and fail for every downloader. The copies are removed
-      # once verified, leaving one binary per target in the artifact.
+      # Each sum is taken from inside the binary's own directory so the file
+      # lists bare filenames rather than build paths, which is what lets
+      # `sha256sum -c` run in the flat directory a downloader ends up with.
+      # The cd is the guarantee: a sum taken from bin/ would record
+      # linux/gpudone and fail for everyone who downloaded the asset. Verifying
+      # here would not catch that - the build paths resolve from bin/ too.
       - name: Checksum the binaries
         working-directory: bin
         run: |
-          cp linux/gpudone windows/gpudone.exe .
-          sha256sum gpudone gpudone.exe > SHA256SUMS
-          sha256sum -c SHA256SUMS
-          rm gpudone gpudone.exe
+          ( cd linux && sha256sum gpudone ) > SHA256SUMS
+          ( cd windows && sha256sum gpudone.exe ) >> SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload binaries

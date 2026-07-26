@@ -6,25 +6,34 @@ Beeps when your NVIDIA GPU finishes a burst of work — model load, inference, r
 
 Point your long-running GPU job at the machine, start `gpudone`, and walk away: when utilization has been quiet for a sustained window after a busy episode, you get a two-tone beep. The detection is time-debounced, so the 0-100% utilization bounces between kernels during real work (visible in any Afterburner chart) don't cause false "done" alerts.
 
+**Why not just `mycommand; notify-send done`?** If your job is a command you launch from a shell, do that — it's simpler. gpudone is for when there's nothing to append to: a batch queued in ComfyUI or A1111 from the browser, a prompt handled by an already-running Ollama or LM Studio server, a Blender or DaVinci render started from the GUI. It watches the GPU itself, so it doesn't care what started the work or where.
+
 **NVIDIA GPUs only** — detection runs on NVML, and one GPU is watched at a time (`--gpu-index`). One codebase, runs natively on **Windows**, **Linux**, and **WSL**. Zero dependencies: NVML is loaded at runtime from the NVIDIA driver itself (`nvml.dll` / `libnvidia-ml.so.1`), no CUDA toolkit needed.
 
 ![gpudone watching a 20-minute inference job on an RTX 3070: startup banner, the busy and work-done events, the live ticker, and the run summary printed on Ctrl+C](docs/screenshot.svg)
 
 ## Quick start
 
+Grab a binary from the [latest release](https://github.com/edsonbrusque/gpudone/releases/latest) — no installer, no runtime to add, no CUDA toolkit.
+
+**Linux / WSL** (needs glibc 2.34 or newer: RHEL 9, Ubuntu 22.04, Debian 12 and later):
+
 ```bash
-./build.sh                  # builds bin/linux/gpudone and bin/windows/gpudone.exe
-./build.sh linux            # Linux target only (no mingw needed)
-./bin/linux/gpudone         # in WSL/Linux
+curl -LO https://github.com/edsonbrusque/gpudone/releases/latest/download/gpudone
+chmod +x gpudone
+./gpudone
 ```
 
-On Windows (PowerShell or cmd):
+**Windows** (PowerShell):
 
 ```powershell
-bin\windows\gpudone.exe
+curl.exe -LO https://github.com/edsonbrusque/gpudone/releases/latest/download/gpudone.exe
+.\gpudone.exe
 ```
 
-Requires g++ for the Linux target and x86_64-w64-mingw32-g++ (mingw-w64) for the Windows cross-build. The Linux build also runs `readelf` (binutils) to check the binary's glibc floor.
+The `.exe` is unsigned, so SmartScreen warns the first time you run it: **More info** → **Run anyway**.
+
+Both binaries are built by CI from the release tag, and releases from v0.2.0 on carry a `SHA256SUMS` file. To check a download against what CI produced, fetch it into the same directory and run `sha256sum --ignore-missing -c SHA256SUMS` — the flag matters, since the file lists both binaries and you have probably only downloaded one. On Windows, compare `Get-FileHash gpudone.exe` against the listed value.
 
 ## Usage
 
@@ -84,6 +93,16 @@ Run summary
 Under WSL the beep is routed to the Windows side via `powershell.exe` interop; on bare Linux it falls back to the terminal bell.
 
 **Stopping the Windows build:** Ctrl+C works from a real console — Windows Terminal, PowerShell, or `cmd`. Some embedded terminals, VS Code's integrated terminal among them, deliver Ctrl+C as a POSIX signal to the WSL side instead, and that never reaches the Windows process: the shell returns to a prompt while `gpudone.exe` keeps running and printing. Use `./bin/linux/gpudone` in those terminals, or stop a stray instance with `taskkill.exe /IM gpudone.exe /F`.
+
+## Build from source
+
+```bash
+./build.sh                  # builds bin/linux/gpudone and bin/windows/gpudone.exe
+./build.sh linux            # Linux target only (no mingw needed)
+./bin/linux/gpudone         # run it
+```
+
+Requires g++ for the Linux target and x86_64-w64-mingw32-g++ (mingw-w64) for the Windows cross-build — the `.exe` is cross-compiled rather than built natively, so that half is done from WSL, and the result runs from PowerShell as `bin\windows\gpudone.exe`. The Linux build also runs `readelf` (binutils) to check the binary's glibc floor.
 
 ## License
 
