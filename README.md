@@ -38,7 +38,7 @@ gpudone [options]
   --config FILE   load settings from FILE (error if missing)
   --once          print one reading and exit
   --beep          play the notification beep and exit
-  --selftest      check the detection logic and argument parsing, then exit
+  --selftest      check detection, argument parsing, and statistics, then exit
   -h, --help      show this help
   --version       show the version and exit
 

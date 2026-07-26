@@ -8,7 +8,7 @@ Single-file C++17 console tool that beeps when GPU work completes: polls NVML ut
 ./build.sh [linux|windows|all]      # default: all -> bin/linux/gpudone, bin/windows/gpudone.exe
 ./clean.sh                          # removes bin/
 ./check-help.sh                     # README usage block still matches --help
-./bin/linux/gpudone --selftest      # deterministic check of detection logic and argument parsing
+./bin/linux/gpudone --selftest      # deterministic check of detection, argument parsing, and statistics
 ./bin/linux/gpudone --once          # one live NVML reading
 ./bin/linux/gpudone --beep          # preview the notification sound
 ```
@@ -22,11 +22,11 @@ CI (`.github/workflows/ci.yml`) runs that same build/selftest/check-help sequenc
 Everything is in `src/gpudone.cpp`, top to bottom:
 
 - **Platform shims** (`#ifdef _WIN32`): library loading (`LoadLibraryExA` with a System32-only search / `dlopen`), `sleep_ms`, `executable_dir`/`user_config_dir` (config file lookup), `notify_beep` (Win32 `Beep()` on Windows; `powershell.exe` interop beep under WSL, `\a` on bare Linux).
-- **NVML subset**: the needed entry points are declared in-source and resolved at runtime from the driver's library — no `nvml.h`, no CUDA toolkit, no import libs. Temperature, power, and memory are optional (missing entry points or failed reads show `n/a` and stay out of the statistics; `GpuSample` carries per-field `_ok` flags). Memory binds the **v1** `nvmlDeviceGetMemoryInfo` deliberately — the `_v2` symbol takes a different struct and would misread silently.
+- **NVML subset**: the needed entry points are declared in-source and resolved at runtime from the driver's library — no `nvml.h`, no CUDA toolkit, no import libs. Temperature, power, and memory are optional (missing entry points or failed reads show `n/a` and stay out of the statistics; `GpuSample` carries per-field `_ok` flags, and `read_gpu_sample()` is the only place their availability is decided). `format_sensor_fields()` renders all three into the single `mem | temp | power` run that both the ticker and `--once` print, so a fourth sensor doesn't touch either format string. Memory binds the **v1** `nvmlDeviceGetMemoryInfo` deliberately — the `_v2` symbol takes a different struct and would misread silently.
 - **State machine**: `state_machine_update()` is a pure function of (state, sample, config) so `selftest_detection()` can drive it with a synthetic trace; `main()` drives it with live data.
-- **Run statistics**: `RunStats` accumulates min/max/sum per poll plus episode totals; `print_run_summary()` prints the block on Ctrl+C. Energy is derived at print time (`power_sum x interval`), not accumulated.
+- **Run statistics**: `RunStats` accumulates min/max/sum per poll plus episode totals; `print_run_summary()` prints the block on Ctrl+C. Energy is derived at print time (`power_sum x interval`), not accumulated. Memory is accumulated in MiB (a byte count overflows the `unsigned int` that `minmax_update()` takes) and converted by `mem_summary_gib()`, which is split out of the printf so `--selftest` can reach the byte -> MiB -> GiB arithmetic.
 - **CLI + config + main loop**: the `SETTINGS[]` table (flag name = config key, help text, range, pointer-to-member into `Config`) single-sources the CLI parser, the `gpudone.conf` parser, and the help text. `parse_cli()` collects everything into `CliArgs` before dispatch; `--help` and `--version` are print-and-exit modes that override any single other mode flag rather than conflicting with it, and `--version` shares `print_version()` with the startup banner so the displayed name (`PROGRAM_NAME`) and format stay single-sourced; config precedence is defaults < file (`--config`, else exe dir, else user dir) < flags. File parsing is strict: an unknown key, bad value, over-long line, or unreadable file aborts with a specific error.
-- **Self-test**: `run_selftest()` sits below the CLI section because it covers both pure-logic pieces — the state machine trace and a `parse_uint()` case table. Both halves run before the verdict so one failure can't mask the other, and the process exit code is what CI reads.
+- **Self-test**: `run_selftest()` sits below the CLI section because it covers all three pure-logic pieces — the state machine trace, a `parse_uint()` case table, and a synthetic-sample check of the memory statistics. All three run before the verdict so one failure can't mask another, and the process exit code is what CI reads.
 
 ## Gotchas
 

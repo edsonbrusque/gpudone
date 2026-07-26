@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Changed
 
 - The `--once` line gained the memory field, in the same position the ticker uses (directly after utilization). Scripts reading that line by field position need adjusting.
-- `--selftest` now checks argument parsing as well as the detection logic, and prints a result line for each.
+- `--selftest` now checks argument parsing and the run statistics as well as the detection logic, and prints a result line for each.
 
 ### Fixed
 

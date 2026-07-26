@@ -108,6 +108,10 @@ static const size_t LINE_BUF_LEN = 128;
 static const size_t SENSOR_BUF_LEN = 16;
 static const size_t DURATION_BUF_LEN = 32;
 
+// The sensor fields joined into the one run both display paths print: three
+// full field buffers plus the separators between them, rounded up.
+static const size_t SENSOR_LINE_BUF_LEN = 4 * SENSOR_BUF_LEN;
+
 // Filesystem paths assembled during the config file lookup.
 static const size_t PATH_BUF_LEN = 512;
 
@@ -415,6 +419,21 @@ static void format_mem_field(char *buf, size_t len, const GpuSample *s) {
     }
 }
 
+// The optional sensors as one "mem | temp | power" run. Both display paths
+// print exactly this, so a fourth sensor is one call and one specifier here
+// rather than an edit to each of their format strings. Every field is padded
+// to its widest rendering, so the run is a constant width and TICKER_WIDTH
+// keeps holding.
+static void format_sensor_fields(char *buf, size_t len, const GpuSample *s) {
+    char mem[SENSOR_BUF_LEN];
+    char temp[SENSOR_BUF_LEN];
+    char power[SENSOR_BUF_LEN];
+    format_mem_field(mem, sizeof(mem), s);
+    format_temp_field(temp, sizeof(temp), s);
+    format_power_field(power, sizeof(power), s);
+    snprintf(buf, len, "%s | %s | %s", mem, temp, power);
+}
+
 // ---------------------------------------------------------------------------
 // Detection state machine
 // ---------------------------------------------------------------------------
@@ -546,6 +565,24 @@ static void stats_update(RunStats *st, const GpuSample *s) {
     }
 }
 
+// The three VRAM figures the summary prints, in GiB. Split out of
+// print_run_summary() so --selftest can check the byte -> MiB -> GiB ladder,
+// which it cannot do through a printf. Requires at least one memory sample:
+// the average divides by the count.
+struct MemSummary {
+    double min_gib;
+    double avg_gib;
+    double max_gib;
+};
+
+static MemSummary mem_summary_gib(const RunStats *st) {
+    MemSummary m;
+    m.min_gib = st->mem_min_mib / MIB_PER_GIB;
+    m.avg_gib = (double)st->mem_sum_mib / st->mem_samples / MIB_PER_GIB;
+    m.max_gib = st->mem_max_mib / MIB_PER_GIB;
+    return m;
+}
+
 // Print the end-of-run summary. Memory/power/temperature lines show n/a when
 // no valid reading was collected during the whole run. in_progress_work_secs
 // is the unfinished episode's work time at exit (0 = none in progress).
@@ -574,10 +611,9 @@ static void print_run_summary(const RunStats *st, unsigned int interval_secs, un
     printf("  Utilization:  min %u%% | avg %.1f%% | max %u%%\n",
            st->util_min, (double)st->util_sum / st->util_samples, st->util_max);
     if (st->mem_samples > 0) {
+        MemSummary mem = mem_summary_gib(st);
         printf("  Memory:       min %.1f GiB | avg %.1f GiB | max %.1f GiB\n",
-               st->mem_min_mib / MIB_PER_GIB,
-               (double)st->mem_sum_mib / st->mem_samples / MIB_PER_GIB,
-               st->mem_max_mib / MIB_PER_GIB);
+               mem.min_gib, mem.avg_gib, mem.max_gib);
     } else {
         printf("  Memory:       n/a\n");
     }
@@ -641,7 +677,7 @@ static void print_usage(FILE *out, const char *prog) {
             "  --config FILE   load settings from FILE (error if missing)\n"
             "  --once          print one reading and exit\n"
             "  --beep          play the notification beep and exit\n"
-            "  --selftest      check the detection logic and argument parsing, then exit\n"
+            "  --selftest      check detection, argument parsing, and statistics, then exit\n"
             "  -h, --help      show this help\n"
             "  --version       show the version and exit\n"
             "\n"
@@ -938,9 +974,9 @@ static bool apply_config(const char *cli_path, Config *cfg, char *loaded, size_t
 }
 
 // ---------------------------------------------------------------------------
-// Self-test - checks the two pieces that are pure logic, so --selftest needs
-// neither a GPU nor a config file. Sits after the CLI section because it
-// exercises parse_uint().
+// Self-test - checks the three pieces that are pure logic, so --selftest
+// needs neither a GPU nor a config file. Sits after the CLI section because
+// it exercises parse_uint().
 // ---------------------------------------------------------------------------
 
 // Drive the state machine with a trace shaped like a real job (idle, a short
@@ -1042,11 +1078,73 @@ static bool selftest_parse_uint(void) {
     return failures == 0;
 }
 
+// Exact equality would pass - every expected figure below is a power-of-two
+// fraction, so it is exact in a double - but a tolerance keeps the check on
+// the value rather than on the bit pattern a rearranged formula produces.
+static bool near_equal(double a, double b) {
+    double diff = a - b;
+    return diff < 1e-9 && diff > -1e-9;
+}
+
+// Check the byte -> MiB -> GiB ladder: the truncating divide and the cast in
+// stats_update(), the min/max/sum accumulation, and the GiB conversion the
+// run summary prints. An unavailable reading must leave every figure alone.
+static bool selftest_mem_stats(void) {
+    // Bytes go in, so the whole conversion ladder is under test rather than
+    // just its top step.
+    static const unsigned long long USED_BYTES[] = {
+        17179869184ULL, // 16 GiB, a byte count that does not fit unsigned int
+        2097151ULL,     // one byte short of 2 MiB: truncates to 1, rounding would give 2
+        1073741824ULL,  // 1 GiB
+        6711934976ULL,  // 6401 MiB, leaving the total indivisible by the sample count
+    };
+    const unsigned long expect_samples = 4;
+    // Deliberately not zero: a smallest sample of 0 MiB would convert to
+    // 0 GiB whatever constant the conversion used, hiding a wrong one.
+    const unsigned int expect_min_mib = 1;
+    const unsigned int expect_max_mib = 16384;
+    const unsigned long long expect_sum_mib = 23810;
+    const double expect_min_gib = 0.0009765625; // 1 / 1024
+    // 23810 MiB / 4 samples / 1024. The odd total is what makes this figure
+    // worth checking: were the average to divide in integers, a total that
+    // happened to divide evenly would hide it.
+    const double expect_avg_gib = 5.81298828125;
+    const double expect_max_gib = 16.0;
+
+    RunStats st = {};
+    for (size_t i = 0; i < sizeof(USED_BYTES) / sizeof(USED_BYTES[0]); i++) {
+        GpuSample s = {};
+        s.mem.used = USED_BYTES[i];
+        s.mem_ok = true;
+        stats_update(&st, &s);
+    }
+    // An unavailable reading must leave every figure alone: were mem_ok
+    // ignored, this one would move all four of them.
+    GpuSample unavailable = {};
+    unavailable.mem.used = 34359738368ULL; // 32 GiB, but mem_ok stays false
+    stats_update(&st, &unavailable);
+
+    MemSummary mem = mem_summary_gib(&st);
+
+    bool pass = (st.mem_samples == expect_samples &&
+                 st.mem_min_mib == expect_min_mib &&
+                 st.mem_max_mib == expect_max_mib &&
+                 st.mem_sum_mib == expect_sum_mib &&
+                 near_equal(mem.min_gib, expect_min_gib) &&
+                 near_equal(mem.avg_gib, expect_avg_gib) &&
+                 near_equal(mem.max_gib, expect_max_gib));
+    printf("selftest: mem samples=%lu min=%u max=%u sum=%llu MiB | %.4f / %.4f / %.4f GiB -> %s\n",
+           st.mem_samples, st.mem_min_mib, st.mem_max_mib, st.mem_sum_mib,
+           mem.min_gib, mem.avg_gib, mem.max_gib, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 static int run_selftest(void) {
-    // Both run before the verdict, so one failure doesn't hide the other.
+    // All three run before the verdict, so one failure doesn't hide another.
     bool detection_ok = selftest_detection();
     bool parse_ok = selftest_parse_uint();
-    return (detection_ok && parse_ok) ? 0 : 1;
+    bool mem_ok = selftest_mem_stats();
+    return (detection_ok && parse_ok && mem_ok) ? 0 : 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1211,13 +1309,9 @@ int main(int argc, char **argv) {
             nvml.shutdown();
             return 1;
         }
-        char temp_buf[SENSOR_BUF_LEN];
-        char power_buf[SENSOR_BUF_LEN];
-        char mem_buf[SENSOR_BUF_LEN];
-        format_temp_field(temp_buf, sizeof(temp_buf), &sample);
-        format_power_field(power_buf, sizeof(power_buf), &sample);
-        format_mem_field(mem_buf, sizeof(mem_buf), &sample);
-        printf("%s: util %u%% | %s | %s | %s\n", gpu_name, sample.util.gpu, mem_buf, temp_buf, power_buf);
+        char sensors[SENSOR_LINE_BUF_LEN];
+        format_sensor_fields(sensors, sizeof(sensors), &sample);
+        printf("%s: util %u%% | %s\n", gpu_name, sample.util.gpu, sensors);
         nvml.shutdown();
         return 0;
     }
@@ -1227,10 +1321,16 @@ int main(int argc, char **argv) {
         printf("Config: %s\n", config_path);
     }
     // Total VRAM is a constant, so it belongs in the banner rather than in
-    // every ticker line; the ticker then carries only the used figure.
-    nvmlMemory_t total_mem;
-    if (nvml.get_memory_info != NULL && nvml.get_memory_info(device, &total_mem) == NVML_SUCCESS) {
-        printf("GPU: %s (%.1f GiB)\n", gpu_name, total_mem.total / BYTES_PER_GIB);
+    // every ticker line; the ticker then carries only the used figure. The
+    // value rides a throwaway sample so that read_gpu_sample() stays the only
+    // place an optional sensor's availability is decided. That costs a whole
+    // sample (four NVML calls, ~0.7 ms) to read one field, and couples the
+    // capacity to the utilization read: a transient failure of either drops
+    // the banner to the bare name for this run. Both are one-shot startup
+    // costs, and the poll loop reports and recovers from the same failure.
+    GpuSample banner_sample;
+    if (read_gpu_sample(device, &banner_sample) == NVML_SUCCESS && banner_sample.mem_ok) {
+        printf("GPU: %s (%.1f GiB)\n", gpu_name, banner_sample.mem.total / BYTES_PER_GIB);
     } else {
         printf("GPU: %s\n", gpu_name);
     }
@@ -1283,15 +1383,11 @@ int main(int argc, char **argv) {
             notify_beep(false);
         }
 
-        char temp_buf[SENSOR_BUF_LEN];
-        char power_buf[SENSOR_BUF_LEN];
-        char mem_buf[SENSOR_BUF_LEN];
-        format_temp_field(temp_buf, sizeof(temp_buf), &sample);
-        format_power_field(power_buf, sizeof(power_buf), &sample);
-        format_mem_field(mem_buf, sizeof(mem_buf), &sample);
+        char sensors[SENSOR_LINE_BUF_LEN];
+        format_sensor_fields(sensors, sizeof(sensors), &sample);
         format_clock(clock_buf, sizeof(clock_buf));
-        snprintf(line_buf, sizeof(line_buf), "[%s] util %3u%% | %s | %s | %s | %s",
-                 sm.busy ? "BUSY" : "IDLE", sample.util.gpu, mem_buf, temp_buf, power_buf, clock_buf);
+        snprintf(line_buf, sizeof(line_buf), "[%s] util %3u%% | %s | %s",
+                 sm.busy ? "BUSY" : "IDLE", sample.util.gpu, sensors, clock_buf);
         print_ticker_line(line_buf);
 
         sleep_until_stop(cfg.interval_secs * 1000);

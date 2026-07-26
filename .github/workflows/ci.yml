@@ -48,9 +48,10 @@ jobs:
       - name: Build Linux and Windows targets
         run: bash ./build.sh all
 
-      # --selftest drives the detection state machine with a synthetic trace
-      # and checks the argument parser, both before any NVML load, so it
-      # needs no GPU on the runner.
+      # --selftest drives the detection state machine with a synthetic trace,
+      # checks the argument parser, and folds synthetic samples through the
+      # memory statistics - all before any NVML load, so it needs no GPU on
+      # the runner.
       - name: Selftest
         run: ./bin/linux/gpudone --selftest
 
