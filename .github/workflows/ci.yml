@@ -43,12 +43,15 @@ jobs:
 
       # Scripts run through bash so the checked-out exec bit can't decide
       # whether the build works (see the fileMode note in CLAUDE.md).
+      # build.sh also asserts the Linux binary's glibc floor, so the runner's
+      # newer glibc can't raise it without failing here.
       - name: Build Linux and Windows targets
         run: bash ./build.sh all
 
       # --selftest drives the detection state machine with a synthetic trace
-      # and returns before any NVML load, so it needs no GPU on the runner.
-      - name: Detection selftest
+      # and checks the argument parser, both before any NVML load, so it
+      # needs no GPU on the runner.
+      - name: Selftest
         run: ./bin/linux/gpudone --selftest
 
       - name: README usage block matches --help

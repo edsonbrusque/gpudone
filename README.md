@@ -24,7 +24,7 @@ On Windows (PowerShell or cmd):
 bin\windows\gpudone.exe
 ```
 
-Requires g++ for the Linux target and x86_64-w64-mingw32-g++ (mingw-w64) for the Windows cross-build.
+Requires g++ for the Linux target and x86_64-w64-mingw32-g++ (mingw-w64) for the Windows cross-build. The Linux build also runs `readelf` (binutils) to check the binary's glibc floor.
 
 ## Usage
 
@@ -38,7 +38,7 @@ gpudone [options]
   --config FILE   load settings from FILE (error if missing)
   --once          print one reading and exit
   --beep          play the notification beep and exit
-  --selftest      run the detection logic against a synthetic trace and exit
+  --selftest      check the detection logic and argument parsing, then exit
   -h, --help      show this help
   --version       show the version and exit
 
@@ -61,10 +61,10 @@ The file is searched next to the executable first, then in the user config dir (
 While running, a one-line ticker shows state, utilization, VRAM in use, temperature, and power:
 
 ```
-[BUSY] util  87% |  6.2 GiB | 62 C | 214.3 W | 14:32:05
+[BUSY] util  87% |   6.2 GiB |  62 C |  214.3 W | 14:32:05
 ```
 
-Total VRAM is printed once in the startup banner, so the ticker carries only the used figure. That figure is device-wide — every process on the card counts towards it, not just your job — and it includes the driver's reserved block, so it reads a couple of hundred MiB above the `Used` line in `nvidia-smi`.
+When the driver reports it, total VRAM is printed once in the startup banner, so the ticker carries only the used figure. That figure is device-wide — every process on the card counts towards it, not just your job — and it includes the driver's reserved block, so it reads above the `Used` line in `nvidia-smi` by whatever that card and driver reserve (a couple of hundred MiB is typical).
 
 State transitions are logged as timestamped lines; "work done" reports how long the episode lasted and beeps. Ctrl+C stops the monitor and prints a run summary:
 

@@ -84,8 +84,11 @@ static const char *CONFIG_FILE_NAME = "gpudone.conf";
 // printed with \r fully overwrites a longer one without ANSI escapes
 // (plain \r + padding works in every console, including old conhost).
 // Must stay above the longest line the loop can emit: state, util, memory,
-// temperature, power, and clock currently reach 55 characters. Re-measure
-// when a field is added or widened rather than assuming the margin holds.
+// temperature, power, and clock reach 58 characters. Each sensor field is
+// padded to its own widest rendering (100+ C, 1000+ W, 100+ GiB), so that
+// 58 is the width of every line, not just the worst case - a field that
+// grew with its value would shift the columns to its right mid-run.
+// Re-measure when a field is added rather than assuming the margin holds.
 static const int TICKER_WIDTH = 60;
 
 // Notification sound: two rising tones, "work done". Single source of
@@ -388,17 +391,17 @@ static const double BYTES_PER_GIB = BYTES_PER_MIB * MIB_PER_GIB;
 // the reading is unavailable.
 static void format_temp_field(char *buf, size_t len, const GpuSample *s) {
     if (s->temp_ok) {
-        snprintf(buf, len, "%2u C", s->temp_c);
+        snprintf(buf, len, "%3u C", s->temp_c);
     } else {
-        snprintf(buf, len, " n/a");
+        snprintf(buf, len, "  n/a");
     }
 }
 
 static void format_power_field(char *buf, size_t len, const GpuSample *s) {
     if (s->power_ok) {
-        snprintf(buf, len, "%5.1f W", s->power_mw / 1000.0);
+        snprintf(buf, len, "%6.1f W", s->power_mw / 1000.0);
     } else {
-        snprintf(buf, len, "    n/a");
+        snprintf(buf, len, "     n/a");
     }
 }
 
@@ -406,9 +409,9 @@ static void format_power_field(char *buf, size_t len, const GpuSample *s) {
 // card count towards it, not just the job being watched.
 static void format_mem_field(char *buf, size_t len, const GpuSample *s) {
     if (s->mem_ok) {
-        snprintf(buf, len, "%4.1f GiB", s->mem.used / BYTES_PER_GIB);
+        snprintf(buf, len, "%5.1f GiB", s->mem.used / BYTES_PER_GIB);
     } else {
-        snprintf(buf, len, "     n/a");
+        snprintf(buf, len, "      n/a");
     }
 }
 
@@ -432,7 +435,7 @@ struct StateMachine {
 
 // Feed one utilization sample; returns the event this sample triggered.
 // Pure function of (state, sample, config) so it can be driven by the
-// synthetic trace in run_selftest() as well as by live NVML data.
+// synthetic trace in selftest_detection() as well as by live NVML data.
 static Event state_machine_update(StateMachine *sm, unsigned int util_pct, const Config *cfg) {
     if (!sm->busy) {
         if (util_pct >= cfg->threshold_pct) {
@@ -492,7 +495,7 @@ struct RunStats {
     unsigned int power_max_mw;
     unsigned long long power_sum_mw;
     unsigned long mem_samples;     // samples with a valid memory reading
-    unsigned int mem_min_mib;      // MiB, not bytes: 8 GiB overflows unsigned int
+    unsigned int mem_min_mib;      // MiB, not bytes: 4 GiB already overflows unsigned int
     unsigned int mem_max_mib;
     unsigned long long mem_sum_mib;
     unsigned long episodes;        // completed busy episodes
@@ -543,8 +546,8 @@ static void stats_update(RunStats *st, const GpuSample *s) {
     }
 }
 
-// Print the end-of-run summary. Power/temperature lines show n/a when no
-// valid reading was collected during the whole run. in_progress_work_secs
+// Print the end-of-run summary. Memory/power/temperature lines show n/a when
+// no valid reading was collected during the whole run. in_progress_work_secs
 // is the unfinished episode's work time at exit (0 = none in progress).
 static void print_run_summary(const RunStats *st, unsigned int interval_secs, unsigned long in_progress_work_secs) {
     if (st->util_samples == 0) {
@@ -608,51 +611,6 @@ static void print_run_summary(const RunStats *st, unsigned int interval_secs, un
 }
 
 // ---------------------------------------------------------------------------
-// Self-test: drive the state machine with a trace shaped like a real job
-// (idle, a short blip, model load + spiky inference, then quiet) and check
-// that exactly one busy episode is detected at the expected samples.
-// ---------------------------------------------------------------------------
-
-static int run_selftest(void) {
-    const Config cfg = {50, 3, 5, 1, 0};
-    const unsigned int trace[] = {
-        0, 0, 5, 0,                          // idle desktop noise
-        100, 100, 0,                         // 2-sample blip: below busy_secs, must NOT trigger
-        0, 0,
-        100, 100, 100,                       // sustained load -> BUSY_START at sample 11
-        0, 0, 100, 0, 0, 0, 90,              // spiky work: quiet runs of 2 and 3, both < idle_secs
-        0, 0, 0, 0, 0,                       // real quiet -> WORK_DONE at sample 23
-        0, 0, 0                              // stays idle, no further events
-    };
-    const int expect_busy_at = 11;
-    const int expect_done_at = 23;
-    const unsigned long expect_work_secs = 10; // samples 9..18 inclusive
-
-    StateMachine sm = {};
-    int busy_at = -1;
-    int done_at = -1;
-    unsigned long work_secs = 0;
-    int events = 0;
-
-    for (int i = 0; i < (int)(sizeof(trace) / sizeof(trace[0])); i++) {
-        Event ev = state_machine_update(&sm, trace[i], &cfg);
-        if (ev == EVENT_BUSY_START) {
-            busy_at = i;
-            events++;
-        } else if (ev == EVENT_WORK_DONE) {
-            done_at = i;
-            work_secs = episode_work_seconds(&sm, &cfg);
-            events++;
-        }
-    }
-
-    bool pass = (events == 2 && busy_at == expect_busy_at && done_at == expect_done_at && work_secs == expect_work_secs);
-    printf("selftest: events=%d busy_at=%d done_at=%d work_secs=%lu -> %s\n",
-           events, busy_at, done_at, work_secs, pass ? "PASS" : "FAIL");
-    return pass ? 0 : 1;
-}
-
-// ---------------------------------------------------------------------------
 // CLI and config file
 // ---------------------------------------------------------------------------
 
@@ -683,7 +641,7 @@ static void print_usage(FILE *out, const char *prog) {
             "  --config FILE   load settings from FILE (error if missing)\n"
             "  --once          print one reading and exit\n"
             "  --beep          play the notification beep and exit\n"
-            "  --selftest      run the detection logic against a synthetic trace and exit\n"
+            "  --selftest      check the detection logic and argument parsing, then exit\n"
             "  -h, --help      show this help\n"
             "  --version       show the version and exit\n"
             "\n"
@@ -695,16 +653,33 @@ static void print_usage(FILE *out, const char *prog) {
 }
 
 // Parse a whole decimal string, enforcing [min, max].
+//
+// The digits are walked here rather than handed to strtoul because glibc
+// 2.38 redirects strtoul to __isoc23_strtoul, pinning the Linux binary to
+// that glibc for a C23 feature base-10 parsing never uses. The same trap
+// sits under strtol and the scanf family, so sscanf is no way around it
+// (the glibc-floor gotcha in CLAUDE.md has the mechanism).
+//
+// Accepting digits and nothing else also rules out the leading whitespace
+// and sign forms strtoul tolerates: a negated value can wrap back into
+// range where unsigned long is 32-bit, as on the Windows target.
 static bool parse_uint(const char *text, unsigned int min, unsigned int max, unsigned int *out) {
-    // strtoul tolerates leading whitespace and sign characters; a whole
-    // decimal string does not (and a negated value can wrap into range
-    // where unsigned long is 32-bit, as on the Windows target).
-    if (isspace((unsigned char)text[0]) || text[0] == '+' || text[0] == '-') {
+    if (text[0] == '\0') {
         return false;
     }
-    char *end = NULL;
-    unsigned long value = strtoul(text, &end, 10);
-    if (end == text || *end != '\0' || value < min || value > max) {
+    unsigned long long value = 0;
+    for (const char *p = text; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        value = value * 10 + (*p - '0');
+        // Bailing out at the first digit past max keeps the accumulator
+        // well inside 64 bits however long the input string is.
+        if (value > max) {
+            return false;
+        }
+    }
+    if (value < min) {
         return false;
     }
     *out = (unsigned int)value;
@@ -900,9 +875,13 @@ static ConfigLoadResult load_config_file(const char *path, Config *cfg) {
         // A chunk without a newline that isn't the final line means fgets
         // split a longer physical line; parsing the fragments would reject
         // a valid file with a wrong line number.
+        //
+        // The limit reported is two less than the buffer, not one: fgets
+        // needs room for the newline as well as the terminator, so a line of
+        // sizeof(line) - 1 characters already comes back split.
         if (strchr(line, '\n') == NULL && !feof(f)) {
             fprintf(stderr, "Error: %s line %d: line too long (max %zu characters)\n",
-                    path, line_no, sizeof(line) - 1);
+                    path, line_no, sizeof(line) - 2);
             ok = false;
             break;
         }
@@ -956,6 +935,118 @@ static bool apply_config(const char *cli_path, Config *cfg, char *loaded, size_t
     }
     loaded[0] = '\0';
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Self-test - checks the two pieces that are pure logic, so --selftest needs
+// neither a GPU nor a config file. Sits after the CLI section because it
+// exercises parse_uint().
+// ---------------------------------------------------------------------------
+
+// Drive the state machine with a trace shaped like a real job (idle, a short
+// blip, model load + spiky inference, then quiet) and check that exactly one
+// busy episode is detected at the expected samples.
+static bool selftest_detection(void) {
+    const Config cfg = {50, 3, 5, 1, 0};
+    const unsigned int trace[] = {
+        0, 0, 5, 0,                          // idle desktop noise
+        100, 100, 0,                         // 2-sample blip: below busy_secs, must NOT trigger
+        0, 0,
+        100, 100, 100,                       // sustained load -> BUSY_START at sample 11
+        0, 0, 100, 0, 0, 0, 90,              // spiky work: quiet runs of 2 and 3, both < idle_secs
+        0, 0, 0, 0, 0,                       // real quiet -> WORK_DONE at sample 23
+        0, 0, 0                              // stays idle, no further events
+    };
+    const int expect_busy_at = 11;
+    const int expect_done_at = 23;
+    const unsigned long expect_work_secs = 10; // samples 9..18 inclusive
+
+    StateMachine sm = {};
+    int busy_at = -1;
+    int done_at = -1;
+    unsigned long work_secs = 0;
+    int events = 0;
+
+    for (int i = 0; i < (int)(sizeof(trace) / sizeof(trace[0])); i++) {
+        Event ev = state_machine_update(&sm, trace[i], &cfg);
+        if (ev == EVENT_BUSY_START) {
+            busy_at = i;
+            events++;
+        } else if (ev == EVENT_WORK_DONE) {
+            done_at = i;
+            work_secs = episode_work_seconds(&sm, &cfg);
+            events++;
+        }
+    }
+
+    bool pass = (events == 2 && busy_at == expect_busy_at && done_at == expect_done_at && work_secs == expect_work_secs);
+    printf("selftest: events=%d busy_at=%d done_at=%d work_secs=%lu -> %s\n",
+           events, busy_at, done_at, work_secs, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// Inputs are stored inline rather than as pointers: a pointer per entry
+// needs a relocation per entry, which moves the table out of .rodata and
+// costs a whole page of the binary. A longer literal than this is
+// a compile error, so the bound needs no runtime check.
+static const size_t PARSE_CASE_TEXT_LEN = 24;
+
+struct ParseCase {
+    char text[PARSE_CASE_TEXT_LEN];
+    unsigned int min;
+    unsigned int max;
+    bool expect_ok;
+    unsigned int expect_value; // only checked when expect_ok
+};
+
+// parse_uint() does its own digit arithmetic instead of calling libc, so the
+// boundaries it has to get right are pinned here rather than left to whoever
+// next mistypes a flag value.
+static bool selftest_parse_uint(void) {
+    static const ParseCase CASES[] = {
+        {"5", 1, 100, true, 5},
+        {"0005", 1, 100, true, 5},    // leading zeros are still a plain decimal
+        {"1", 1, 100, true, 1},       // at min
+        {"100", 1, 100, true, 100},   // at max
+        {"0", 0, 63, true, 0},        // gpu-index counts from zero
+        {"", 0, 63, false, 0},        // min 0, so only the empty-string guard rejects this
+        {"0", 1, 100, false, 0},      // below min
+        {"101", 1, 100, false, 0},    // above max
+        {"5x", 1, 100, false, 0},
+        {"x5", 1, 100, false, 0},
+        {" 5", 1, 100, false, 0},     // strtoul would have skipped the space
+        {"5 ", 1, 100, false, 0},
+        {"+5", 1, 100, false, 0},
+        {"-1", 1, 100, false, 0},     // wraps into range if a signed parse negates it
+        {"3600", 1, 3600, true, 3600},
+        {"99999999999999999999", 1, 3600, false, 0},   // must not overflow the accumulator
+        {"4294967295", 1, 4294967295u, true, 4294967295u},
+        {"4294967296", 1, 4294967295u, false, 0},      // one past 32-bit unsigned
+    };
+    const size_t num_cases = sizeof(CASES) / sizeof(CASES[0]);
+    size_t failures = 0;
+
+    for (size_t i = 0; i < num_cases; i++) {
+        const ParseCase *c = &CASES[i];
+        unsigned int value = 0;
+        bool ok = parse_uint(c->text, c->min, c->max, &value);
+        if (ok != c->expect_ok || (ok && value != c->expect_value)) {
+            printf("selftest: parse_uint(\"%s\", %u, %u) -> ok=%d value=%u, expected ok=%d value=%u\n",
+                   c->text, c->min, c->max, (int)ok, value, (int)c->expect_ok, c->expect_value);
+            failures++;
+        }
+    }
+
+    printf("selftest: parse_uint %zu/%zu cases -> %s\n",
+           num_cases - failures, num_cases, failures == 0 ? "PASS" : "FAIL");
+    return failures == 0;
+}
+
+static int run_selftest(void) {
+    // Both run before the verdict, so one failure doesn't hide the other.
+    bool detection_ok = selftest_detection();
+    bool parse_ok = selftest_parse_uint();
+    return (detection_ok && parse_ok) ? 0 : 1;
 }
 
 // ---------------------------------------------------------------------------

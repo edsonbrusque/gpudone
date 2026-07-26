@@ -8,11 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
-- VRAM usage: the ticker shows memory in use, the startup banner shows the card's total capacity, and the Ctrl+C summary reports min/avg/max. The figure is device-wide, so every process on the card counts towards it, and it includes the driver's reserved block — it reads a couple of hundred MiB above the `Used` line in `nvidia-smi`. Drivers whose NVML lacks the memory entry point show `n/a`, as with temperature and power.
+- VRAM usage: the ticker shows memory in use, the startup banner shows the card's total capacity, and the Ctrl+C summary reports min/avg/max. The figure is device-wide, so every process on the card counts towards it, and it includes the driver's reserved block — it reads above the `Used` line in `nvidia-smi` by whatever that card and driver reserve. Drivers whose NVML lacks the memory entry point show `n/a`, as with temperature and power.
 
 ### Changed
 
 - The `--once` line gained the memory field, in the same position the ticker uses (directly after utilization). Scripts reading that line by field position need adjusting.
+- `--selftest` now checks argument parsing as well as the detection logic, and prints a result line for each.
+
+### Fixed
+
+- The Linux binary now runs on glibc 2.34 and newer — RHEL 9, Ubuntu 22.04, Debian 12 — instead of requiring 2.38, which limited the release download to distros from 2023 onward. Nothing about how arguments and config values are accepted changed.
 
 ## v0.1.0 — 2026-07-25 21:18 UTC
 

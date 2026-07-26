@@ -24,14 +24,14 @@
 
     <text x="22" y="64" xml:space="preserve">PS C:\gpudone\bin\windows&gt; <tspan fill="#f9f1a5">.\gpudone.exe</tspan></text>
 
-    <text x="22" y="85" xml:space="preserve">gpudone 0.1.0-dev</text>
+    <text x="22" y="85" xml:space="preserve">gpudone 0.2.0-dev</text>
     <text x="22" y="106" xml:space="preserve">GPU: NVIDIA GeForce RTX 3070 (8.0 GiB)</text>
     <text x="22" y="127" xml:space="preserve">Busy: util &gt;= 30% for 3s | Done: util &lt; 30% for 10s | Poll: 1s</text>
     <text x="22" y="148" xml:space="preserve">Press Ctrl+C to stop.</text>
 
     <text x="22" y="169" xml:space="preserve">[18:23:23] GPU busy - work started (util 99%)</text>
     <text x="22" y="190" xml:space="preserve">[18:43:02] Work done - busy for 19m 17s</text>
-    <text x="22" y="211" xml:space="preserve">[IDLE] util  18% |  6.2 GiB | 46 C |  27.1 W | 18:43:19</text>
+    <text x="22" y="211" xml:space="preserve">[IDLE] util  18% |   6.2 GiB |  46 C |   27.1 W | 18:43:19</text>
     <text x="22" y="232" xml:space="preserve">Stopped.</text>
 
     <text x="22" y="274" xml:space="preserve">Run summary</text>
